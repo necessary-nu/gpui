@@ -19,7 +19,7 @@ use std::{
 };
 
 pub(crate) struct TestWindowState {
-    a11y_callbacks: Option<crate::A11yCallbacks>,
+    a11y_callbacks: Option<Rc<crate::A11yCallbacks>>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -67,6 +67,8 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    a11y_updates: Vec<accesskit::TreeUpdate>,
+    window_commands: Vec<&'static str>,
 }
 
 #[derive(Clone)]
@@ -101,10 +103,9 @@ impl TestWindow {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_accessibility_activation(&self) {
-        let callbacks = self.0.lock().a11y_callbacks.take();
+        let callbacks = self.0.lock().a11y_callbacks.clone();
         if let Some(callbacks) = callbacks {
             (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
         }
     }
 
@@ -168,8 +169,49 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            a11y_updates: Vec::new(),
+            window_commands: Vec::new(),
         })))
     }
+    /// Simulates a screen reader connecting through the platform adapter.
+    pub fn simulate_a11y_activation(&self) -> bool {
+        let callbacks = self.0.lock().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            if let Some(initial) = (callbacks.activation)() {
+                self.0.lock().a11y_updates.push(initial);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Simulates a screen reader disconnecting through the platform adapter.
+    pub fn simulate_a11y_deactivation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            (callbacks.deactivation)();
+        }
+    }
+
+    /// Delivers a screen-reader action through the ordinary platform callback.
+    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) {
+        let callbacks = self.0.lock().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            (callbacks.action)(request);
+        }
+    }
+
+    /// Drains the actual AccessKit updates delivered to the platform adapter.
+    pub fn take_a11y_updates(&self) -> Vec<accesskit::TreeUpdate> {
+        std::mem::take(&mut self.0.lock().a11y_updates)
+    }
+
+    /// Routing evidence only; native OS effects require a real window.
+    pub fn take_window_commands(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.0.lock().window_commands)
+    }
+
     pub fn simulate_close(&self) {
         let callback = self.0.lock().close_callback.take();
         if let Some(callback) = callback {
@@ -401,7 +443,11 @@ impl TestWindow {
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
-        self.0.lock().a11y_callbacks = Some(callbacks);
+        self.0.lock().a11y_callbacks = Some(Rc::new(callbacks));
+    }
+
+    fn a11y_tree_update(&self, update: accesskit::TreeUpdate) {
+        self.0.lock().a11y_updates.push(update);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
@@ -571,16 +617,21 @@ impl PlatformWindow for TestWindow {
     }
 
     fn minimize(&self) {
-        unimplemented!()
+        self.0.lock().window_commands.push("minimize");
     }
 
     fn zoom(&self) {
-        unimplemented!()
+        self.0.lock().window_commands.push("zoom");
+    }
+
+    fn titlebar_double_click(&self, _: bool, _: bool) {
+        self.0.lock().window_commands.push("double-click");
     }
 
     fn toggle_fullscreen(&self) {
         let platform = {
             let mut lock = self.0.lock();
+            lock.window_commands.push("fullscreen");
             lock.is_fullscreen = !lock.is_fullscreen;
             lock.platform.upgrade()
         };
@@ -750,7 +801,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn start_window_move(&self) {
-        unimplemented!()
+        self.0.lock().window_commands.push("move");
     }
 
     fn can_start_external_drag(&self) -> bool {
