@@ -11,7 +11,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    any::Any, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    sync::Arc, time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -65,6 +66,7 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub textures: Vec<PaintTexture>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
 }
@@ -84,6 +86,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.textures.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -301,6 +304,11 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface);
             }
+            Primitive::Texture(texture) => {
+                let mut texture = texture.clone();
+                texture.order = order;
+                self.textures.push(texture);
+            }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
                 ..*native_view
@@ -403,6 +411,7 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.textures.sort_by_key(|texture| texture.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -470,6 +479,8 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            textures_start: 0,
+            textures_iter: self.textures.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
@@ -545,6 +556,7 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    Texture,
     NativeView,
 }
 
@@ -565,6 +577,7 @@ impl PrimitiveKind {
             | Self::Path
             | Self::Underline
             | Self::Surface
+            | Self::Texture
             | Self::NativeView) => kind,
         }
     }
@@ -596,6 +609,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    Texture(PaintTexture),
     NativeView(PaintNativeView),
 }
 
@@ -611,6 +625,7 @@ impl Primitive {
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
+            Primitive::Texture(_) => PrimitiveKind::Texture,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -625,6 +640,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::Texture(texture) => &texture.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -639,6 +655,7 @@ impl Primitive {
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
+            | Primitive::Texture(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
     }
@@ -659,6 +676,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::Texture(texture) => &texture.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -688,6 +706,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    textures_start: usize,
+    textures_iter: Peekable<slice::Iter<'a, PaintTexture>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -725,6 +745,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.textures_iter.peek().map(|texture| texture.order),
+                PrimitiveKind::Texture,
             ),
             (
                 self.native_views_iter
@@ -877,6 +901,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::Texture => {
+                let textures_start = self.textures_start;
+                let mut textures_end = textures_start + 1;
+                self.textures_iter.next();
+                while self
+                    .textures_iter
+                    .next_if(|texture| (texture.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    textures_end += 1;
+                }
+                self.textures_start = textures_end;
+                Some(PrimitiveBatch::Textures(textures_start..textures_end))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -925,6 +963,7 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    Textures(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -958,6 +997,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::Textures(range) => format!("textures ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1280,6 +1320,50 @@ pub struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+/// A texture the app rendered on the window's GPU device, composited into the
+/// scene by the window's renderer.
+#[derive(Clone, Debug)]
+pub struct PaintTexture {
+    /// The texture's position among the scene's other primitives.
+    pub order: DrawOrder,
+    /// Where the texture is drawn, stretched over these bounds.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The clip applied to the texture.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The texture, as the renderer that draws it understands it.
+    pub texture: SharedTexture,
+}
+
+impl From<PaintTexture> for Primitive {
+    fn from(texture: PaintTexture) -> Self {
+        Primitive::Texture(texture)
+    }
+}
+
+/// A handle to an app texture that only the window's renderer interprets: each
+/// renderer documents the type it accepts and skips handles of any other type.
+/// The texture holds color premultiplied by alpha.
+#[derive(Clone)]
+pub struct SharedTexture(Arc<dyn Any>);
+
+impl SharedTexture {
+    /// Wraps a renderer-specific texture handle.
+    pub fn new<T: Any>(texture: T) -> Self {
+        Self(Arc::new(texture))
+    }
+
+    /// The handle, if it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for SharedTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTexture").finish_non_exhaustive()
     }
 }
 

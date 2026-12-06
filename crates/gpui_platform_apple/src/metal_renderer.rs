@@ -818,6 +818,9 @@ impl MetalRenderer {
                         return Err(error);
                     }
                 }
+                // App textures reach the Metal renderer as IOSurface-backed
+                // surfaces (`Window::paint_surface`); it accepts no texture handles.
+                PrimitiveBatch::Textures(_) => {}
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
