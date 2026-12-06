@@ -6100,6 +6100,18 @@ impl Window {
 
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
+    /// The surface is stretched over `bounds` and clipped to the current content
+    /// mask. `image_buffer` must be backed by an IOSurface and have one of these
+    /// pixel formats:
+    ///
+    /// - `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`: a video frame, converted
+    ///   from full-range YCbCr and drawn opaque.
+    /// - `kCVPixelFormatType_32BGRA`: color premultiplied by alpha, blended over
+    ///   what is beneath it. When `bounds` covers exactly the buffer's size in
+    ///   device pixels, each pixel is drawn exactly as stored.
+    ///
+    /// The renderer fails the frame for any other format.
+    ///
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn paint_surface(

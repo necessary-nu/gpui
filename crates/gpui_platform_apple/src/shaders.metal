@@ -973,6 +973,16 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
   return ycbcrToRGBTransform * ycbcr;
 }
 
+// Samples a 32BGRA surface whose color is premultiplied by alpha. The surface
+// pipeline blends with a source factor of one, so the color is not multiplied
+// by alpha again.
+fragment float4 bgra_surface_fragment(SurfaceFragmentInput input [[stage_in]],
+                                      texture2d<float> bgra_texture
+                                      [[texture(SurfaceInputIndex_BgraTexture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
+  return bgra_texture.sample(texture_sampler, input.texture_position);
+}
+
 struct NativeViewVertexOutput {
   float4 position [[position]];
 };
