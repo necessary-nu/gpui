@@ -2,7 +2,7 @@ use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
     HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
     PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
+    PromptButton, RequestFrameOptions, ScaledPixels, Scene, Size, TestDisplay, TestPlatform,
     TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
@@ -69,6 +69,41 @@ pub(crate) struct TestWindowState {
     start_external_drag_result: bool,
     a11y_updates: Vec<accesskit::TreeUpdate>,
     window_commands: Vec<&'static str>,
+}
+
+/// What a window's last drawn frame painted from outside GPUI's own
+/// primitives, by bounds in device pixels: surfaces, app textures, and images
+/// (polychrome sprites, which include color glyphs).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaintedFrame {
+    /// Bounds of each surface painted with `Window::paint_surface`.
+    pub surfaces: Vec<Bounds<ScaledPixels>>,
+    /// Bounds of each texture painted with `Window::paint_texture`.
+    pub textures: Vec<Bounds<ScaledPixels>>,
+    /// Bounds of each image painted with `Window::paint_image`.
+    pub images: Vec<Bounds<ScaledPixels>>,
+}
+
+impl PaintedFrame {
+    pub(crate) fn of(scene: &Scene) -> Self {
+        Self {
+            surfaces: scene
+                .surfaces
+                .iter()
+                .map(|surface| surface.bounds)
+                .collect(),
+            textures: scene
+                .textures
+                .iter()
+                .map(|texture| texture.bounds)
+                .collect(),
+            images: scene
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| sprite.bounds)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone)]

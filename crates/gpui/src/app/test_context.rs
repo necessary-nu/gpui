@@ -966,6 +966,16 @@ impl VisualTestContext {
         self.cx.dispatch_action(self.window, action)
     }
 
+    /// What the window's last drawn frame painted from outside GPUI's own
+    /// primitives: surfaces, app textures and images.
+    pub fn painted_frame(&mut self) -> crate::PaintedFrame {
+        self.cx
+            .update_window(self.window, |_, window, _| {
+                crate::PaintedFrame::of(&window.rendered_frame.scene)
+            })
+            .expect("window not found")
+    }
+
     /// Read the title off the window (set by `Window#set_window_title`)
     pub fn window_title(&mut self) -> Option<String> {
         self.cx.test_window(self.window).0.lock().title.clone()
