@@ -330,6 +330,30 @@ where
     }
 }
 
+/// The GPU device a window renders with, shared with the app so that it can
+/// render textures for [`Window::paint_texture`]. Only the window's platform
+/// interprets the handle and documents its type.
+#[derive(Clone)]
+pub struct SharedGpuDevice(std::sync::Arc<dyn std::any::Any>);
+
+impl SharedGpuDevice {
+    /// Wraps a platform-specific device handle.
+    pub fn new<T: std::any::Any>(device: T) -> Self {
+        Self(std::sync::Arc::new(device))
+    }
+
+    /// The handle, if it is a `T`.
+    pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for SharedGpuDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedGpuDevice").finish_non_exhaustive()
+    }
+}
+
 /// Information about the GPU GPUI is running on.
 #[derive(Default, Debug, serde::Serialize, serde::Deserialize, Clone)]
 pub struct GpuSpecs {
