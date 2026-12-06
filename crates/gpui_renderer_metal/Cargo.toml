@@ -23,6 +23,8 @@ bench-support = ["gpui/bench-support", "headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 headless-renderer = ["gpui/headless-renderer"]
 runtime_shaders = []
+# IOSurface-backed BGRA buffers shared with a wgpu device on the Metal backend.
+wgpu = ["dep:wgpu", "dep:objc2-io-surface", "objc2-core-video/CVPixelBufferIOSurface", "objc2-core-video/objc2-io-surface", "objc2-metal/objc2-io-surface"]
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 anyhow.workspace = true
@@ -32,7 +34,7 @@ etagere.workspace = true
 gpui.workspace = true
 log.workspace = true
 objc2.workspace = true
-objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFDictionary", "CFCGTypes"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
 objc2-core-video = { workspace = true, features = ["CVBase", "CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
 objc2-foundation.workspace = true
@@ -60,7 +62,9 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLTypes",
 ] }
 objc2-quartz-core = { workspace = true, features = ["CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"], optional = true }
 parking_lot.workspace = true
+wgpu = { workspace = true, optional = true, features = ["metal"] }
 
 [build-dependencies]
 cbindgen.workspace = true

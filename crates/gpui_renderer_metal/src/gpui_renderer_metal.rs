@@ -3,5 +3,7 @@
 
 mod metal_atlas;
 mod metal_renderer;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_surface;
 
 pub use metal_renderer::*;
