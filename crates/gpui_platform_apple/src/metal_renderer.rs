@@ -13,7 +13,8 @@ use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
-    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
@@ -1742,6 +1743,83 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
             ..Default::default()
         })
     }
+}
+
+/// Creates an IOSurface-backed `kCVPixelFormatType_32BGRA` pixel buffer of
+/// `width` by `height` pixels holding `rgba`: tightly packed RGBA8 rows whose
+/// color is premultiplied by alpha, which is how the renderer composites it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn bgra_surface_from_rgba(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) -> Result<CFRetained<objc2_core_video::CVPixelBuffer>> {
+    use objc2_core_foundation::{CFDictionary, CFType};
+    use objc2_core_video::{
+        CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+        kCVPixelBufferIOSurfacePropertiesKey,
+    };
+
+    anyhow::ensure!(
+        width > 0
+            && height > 0
+            && Some(rgba.len())
+                == width
+                    .checked_mul(height)
+                    .and_then(|pixels| pixels.checked_mul(4)),
+        "expected {width}x{height} RGBA8 pixels, got {} bytes",
+        rgba.len()
+    );
+    // SAFETY: The key is an immutable CoreVideo constant.
+    let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
+    let attributes = CFDictionary::from_slices(
+        &[surface_properties_key],
+        &[&*CFDictionary::<CFType, CFType>::empty()],
+    );
+    let mut image_buffer = ptr::null_mut();
+    // SAFETY: The attributes map CFString keys to CF values and the output pointer is writable.
+    let status = unsafe {
+        CVPixelBufferCreate(
+            None,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            Some(attributes.as_opaque()),
+            ptr::NonNull::from(&mut image_buffer),
+        )
+    };
+    anyhow::ensure!(
+        status == kCVReturnSuccess,
+        "creating BGRA pixel buffer: status {status}"
+    );
+    let image_buffer = ptr::NonNull::new(image_buffer).context("retrieving BGRA pixel buffer")?;
+    // SAFETY: The successful create call transfers ownership of this non-null buffer.
+    let image_buffer = unsafe { CFRetained::from_raw(image_buffer) };
+
+    // SAFETY: The buffer stays locked while its base address is written, and
+    // every row written lies within `bytes_per_row * height` bytes.
+    unsafe {
+        let status = CVPixelBufferLockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty());
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "locking BGRA pixel buffer: status {status}"
+        );
+        let base = CVPixelBufferGetBaseAddress(&image_buffer).cast::<u8>();
+        let bytes_per_row = CVPixelBufferGetBytesPerRow(&image_buffer);
+        for (y, source_row) in rgba.chunks_exact(width * 4).enumerate() {
+            let row = slice::from_raw_parts_mut(base.add(y * bytes_per_row), width * 4);
+            for (target, source) in row.chunks_exact_mut(4).zip(source_row.chunks_exact(4)) {
+                target.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+            }
+        }
+        let status = CVPixelBufferUnlockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty());
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "unlocking BGRA pixel buffer: status {status}"
+        );
+    }
+    Ok(image_buffer)
 }
 
 #[cfg(test)]
