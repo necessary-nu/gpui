@@ -1515,3 +1515,27 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
 
     return ycbcr_to_RGB * y_cb_cr;
 }
+
+// --- textures --- //
+
+@group(1) @binding(0) var<uniform> texture_locals: SurfaceParams;
+@group(1) @binding(1) var t_paint: texture_2d<f32>;
+@group(1) @binding(2) var s_paint: sampler;
+
+@vertex
+fn vs_texture(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+
+    var out = SurfaceVarying();
+    let clipped = clip_to_mask(unit_vertex, texture_locals.bounds, texture_locals.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    // The whole texture is drawn, so sample at the vertex's position within the unclipped bounds.
+    out.texture_position = clipped.unit_vertex;
+    return out;
+}
+
+// The texture already holds color premultiplied by alpha, which its pipeline blends as such.
+@fragment
+fn fs_texture(input: SurfaceVarying) -> @location(0) vec4<f32> {
+    return textureSampleLevel(t_paint, s_paint, input.texture_position, 0.0);
+}
