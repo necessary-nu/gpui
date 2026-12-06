@@ -73,7 +73,7 @@ pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 #[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
 pub(crate) use test::TestPlatform;
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestPlatform, TestWindow};
+pub use test::{PaintedFrame, TestPlatform, TestWindow};
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]

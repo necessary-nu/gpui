@@ -3,6 +3,8 @@ mod platform;
 mod window;
 
 pub use platform::TestPlatform;
+#[cfg(any(test, feature = "test-support"))]
+pub use window::PaintedFrame;
 pub use window::TestWindow;
 
 use display::TestDisplay;

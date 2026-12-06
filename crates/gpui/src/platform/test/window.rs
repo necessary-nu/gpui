@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "test-support"))]
+use crate::ScaledPixels;
 use crate::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult, DisplayId,
     DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, Modifiers, NativeViewId, Pixels, Platform,
@@ -82,6 +84,43 @@ pub(super) struct TestWindowState {
     start_external_drag_result: bool,
     a11y_updates: Vec<accesskit::TreeUpdate>,
     window_commands: Vec<&'static str>,
+}
+
+/// What a window's last drawn frame painted from outside GPUI's own
+/// primitives, by bounds in device pixels: surfaces, app textures, and images
+/// (polychrome sprites, which include color glyphs).
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaintedFrame {
+    /// Bounds of each surface painted with `Window::paint_surface`.
+    pub surfaces: Vec<Bounds<ScaledPixels>>,
+    /// Bounds of each texture painted with `Window::paint_texture`.
+    pub textures: Vec<Bounds<ScaledPixels>>,
+    /// Bounds of each image painted with `Window::paint_image`.
+    pub images: Vec<Bounds<ScaledPixels>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl PaintedFrame {
+    pub(crate) fn of(scene: &Scene) -> Self {
+        Self {
+            surfaces: scene
+                .surfaces
+                .iter()
+                .map(|surface| surface.bounds)
+                .collect(),
+            textures: scene
+                .textures
+                .iter()
+                .map(|texture| texture.bounds)
+                .collect(),
+            images: scene
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| sprite.bounds)
+                .collect(),
+        }
+    }
 }
 
 /// A simulated window. Clones and windows from [`TestPlatform::window`] inspect
