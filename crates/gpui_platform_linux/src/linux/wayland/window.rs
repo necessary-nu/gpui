@@ -2305,6 +2305,10 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().renderer.as_ref()?.gpu_specs()
     }
 
+    fn gpu_device(&self) -> Option<gpui::SharedGpuDevice> {
+        self.borrow().renderer.as_ref()?.gpu_device()
+    }
+
     fn play_system_bell(&self) {
         let state = self.borrow();
         let surface = if state.surface_state.toplevel().is_some() {

@@ -1033,6 +1033,10 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
+    fn gpu_device(&self) -> Option<gpui::SharedGpuDevice> {
+        self.inner.state.borrow().renderer.gpu_device()
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}

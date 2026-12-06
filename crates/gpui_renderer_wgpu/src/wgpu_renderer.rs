@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    Scene, SharedGpuDevice, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -108,6 +108,22 @@ struct GammaParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     _pad: u32,
+}
+
+/// The wgpu device and queue a window renders with. Windows on wgpu platforms
+/// share them through `Window::gpu_device`, so the app can render textures on
+/// them to paint with `Window::paint_texture`.
+#[derive(Clone)]
+pub struct WgpuDevice {
+    pub device: Arc<wgpu::Device>,
+    pub queue: Arc<wgpu::Queue>,
+}
+
+impl WgpuDevice {
+    /// The device a window shares, if the window renders with wgpu.
+    pub fn from_shared(shared: &SharedGpuDevice) -> Option<&Self> {
+        shared.downcast_ref()
+    }
 }
 
 pub struct WgpuSurfaceConfig {
@@ -1128,6 +1144,12 @@ impl WgpuRenderer {
 
     /// Returns `None` once GPU resources have been released by `destroy` or a pending
     /// device recovery.
+    /// The device and queue this renderer draws with, for the app to render the
+    /// textures it paints with `Window::paint_texture`.
+    pub fn gpu_device(&self) -> Option<SharedGpuDevice> {
+        Some(SharedGpuDevice::new(self.core()?.wgpu_device()))
+    }
+
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
@@ -1365,6 +1387,13 @@ impl WgpuRendererCore {
 
     fn resources(&self) -> &WgpuResources {
         &self.resources
+    }
+
+    fn wgpu_device(&self) -> WgpuDevice {
+        WgpuDevice {
+            device: Arc::clone(&self.resources.device),
+            queue: Arc::clone(&self.resources.queue),
+        }
     }
 
     fn rebuild_pipelines(
@@ -2563,6 +2592,11 @@ impl QueryPool {
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
+    /// The device and queue this renderer draws with.
+    pub fn gpu_device(&self) -> WgpuDevice {
+        self.core.wgpu_device()
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
