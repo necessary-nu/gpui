@@ -85,7 +85,8 @@ use crate::{
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    ShapedGlyph, ShapedRun, SharedGpuDevice, SharedString, Size, Task, TileId, Window, point, px,
+    size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1478,6 +1479,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+
+    /// The GPU device the window's renderer draws with, when the renderer
+    /// shares it with the app for [`Window::paint_texture`].
+    fn gpu_device(&self) -> Option<SharedGpuDevice> {
+        None
+    }
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {

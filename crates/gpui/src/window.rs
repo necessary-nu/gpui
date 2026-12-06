@@ -43,7 +43,8 @@ use crate::{
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
     Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
     RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Scene, Shadow, SharedString, SharedTexture, Size, SpriteAnimationId, StrikethroughStyle, Style,
+    ScaledPixels, Scene, Shadow, SharedGpuDevice, SharedString, SharedTexture, Size,
+    SpriteAnimationId, StrikethroughStyle, Style,
     SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
@@ -5892,7 +5893,7 @@ impl Window {
     /// mask. It must hold color premultiplied by alpha, and its handle must be one
     /// the window's renderer documents; a renderer skips handles of any other type.
     /// On wgpu platforms the handle is a `wgpu::TextureView` of an `Rgba8Unorm`
-    /// texture created on the device the window renders with. When `bounds` covers
+    /// texture created on the device of [`Window::gpu_device`]. When `bounds` covers
     /// exactly the texture's size in device pixels, each pixel is drawn exactly as
     /// stored.
     ///
@@ -5908,6 +5909,15 @@ impl Window {
             content_mask,
             texture,
         });
+    }
+
+    /// The GPU device this window renders with, for an app that renders textures
+    /// to paint with [`Window::paint_texture`]. `None` when the window's renderer
+    /// does not share its device. On wgpu platforms the handle is a
+    /// `gpui_renderer_wgpu::WgpuDevice`. The device can change when the renderer recovers
+    /// from a lost device, so compare it on each frame before reusing textures.
+    pub fn gpu_device(&self) -> Option<SharedGpuDevice> {
+        self.platform_window.gpu_device()
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
