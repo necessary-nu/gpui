@@ -19,7 +19,7 @@ use std::{
 mod simulation;
 
 pub(super) struct TestWindowState {
-    a11y_callbacks: Option<crate::A11yCallbacks>,
+    a11y_callbacks: Option<Rc<crate::A11yCallbacks>>,
     bounds: Bounds<Pixels>,
     handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -80,6 +80,8 @@ pub(super) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    a11y_updates: Vec<accesskit::TreeUpdate>,
+    window_commands: Vec<&'static str>,
 }
 
 /// A simulated window. Clones and windows from [`TestPlatform::window`] inspect
@@ -237,6 +239,8 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            a11y_updates: Vec::new(),
+            window_commands: Vec::new(),
         };
         Self {
             state: Rc::new(RefCell::new(state)),
@@ -354,7 +358,11 @@ impl TestWindow {
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
-        self.state.borrow_mut().a11y_callbacks = Some(callbacks);
+        self.state.borrow_mut().a11y_callbacks = Some(Rc::new(callbacks));
+    }
+
+    fn a11y_tree_update(&self, update: accesskit::TreeUpdate) {
+        self.state.borrow_mut().a11y_updates.push(update);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
@@ -614,13 +622,16 @@ impl PlatformWindow for TestWindow {
     fn show_character_palette(&self) {}
 
     fn minimize(&self) {
-        self.state.borrow_mut().minimize_count += 1;
+        let mut state = self.state.borrow_mut();
+        state.minimize_count += 1;
+        state.window_commands.push("minimize");
     }
 
     /// Like [`Self::toggle_fullscreen`], keeps the bounds and reports a resize later.
     fn zoom(&self) {
         {
             let mut state = self.state.borrow_mut();
+            state.window_commands.push("zoom");
             if state.is_fullscreen {
                 return;
             }
@@ -629,9 +640,14 @@ impl PlatformWindow for TestWindow {
         self.report_size_later();
     }
 
+    fn titlebar_double_click(&self, _: bool, _: bool) {
+        self.state.borrow_mut().window_commands.push("double-click");
+    }
+
     fn toggle_fullscreen(&self) {
         {
             let mut state = self.state.borrow_mut();
+            state.window_commands.push("fullscreen");
             state.is_fullscreen = !state.is_fullscreen;
         }
         self.report_size_later();
@@ -790,7 +806,9 @@ impl PlatformWindow for TestWindow {
     }
 
     fn start_window_move(&self) {
-        self.state.borrow_mut().window_move_count += 1;
+        let mut state = self.state.borrow_mut();
+        state.window_move_count += 1;
+        state.window_commands.push("move");
     }
 
     fn can_start_external_drag(&self) -> bool {

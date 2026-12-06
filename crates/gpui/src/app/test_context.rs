@@ -195,6 +195,60 @@ impl TestAppContext {
         .build()
     }
 
+    /// Connects a simulated screen reader to a test window.
+    pub fn simulate_a11y_activation(&mut self, window: AnyWindowHandle) -> bool {
+        let active = self.platform().expect_window(window).simulate_a11y_activation();
+        self.run_until_parked();
+        active
+    }
+
+    /// Disconnects the simulated screen reader from a test window.
+    pub fn simulate_a11y_deactivation(&mut self, window: AnyWindowHandle) {
+        self.platform()
+            .expect_window(window)
+            .simulate_a11y_deactivation();
+        self.run_until_parked();
+    }
+
+    /// Requests an accessibility action via the test platform adapter.
+    pub fn simulate_a11y_action(
+        &mut self,
+        window: AnyWindowHandle,
+        request: accesskit::ActionRequest,
+    ) {
+        self.platform()
+            .expect_window(window)
+            .simulate_a11y_action(request);
+        self.run_until_parked();
+    }
+
+    /// Drains the actual AccessKit updates received by the test adapter.
+    pub fn take_a11y_updates(&self, window: AnyWindowHandle) -> Vec<accesskit::TreeUpdate> {
+        self.platform().expect_window(window).take_a11y_updates()
+    }
+
+    /// Exercises the registered native text service without replacing the editor.
+    pub fn with_platform_input<R>(
+        &mut self,
+        window: AnyWindowHandle,
+        callback: impl FnOnce(&mut crate::PlatformInputHandler) -> R,
+    ) -> R {
+        use crate::PlatformWindow;
+        let mut platform = self.platform().expect_window(window);
+        let mut handler = platform
+            .take_input_handler()
+            .expect("focused native input handler");
+        let result = callback(&mut handler);
+        platform.set_input_handler(handler);
+        self.run_until_parked();
+        result
+    }
+
+    /// Reading consumes the evidence, so each assertion observes only new commands.
+    pub fn take_window_commands(&self, window: AnyWindowHandle) -> Vec<&'static str> {
+        self.platform().expect_window(window).take_window_commands()
+    }
+
     /// Create a single TestAppContext, for non-multi-client tests
     pub fn single() -> Self {
         Self::builder().build()

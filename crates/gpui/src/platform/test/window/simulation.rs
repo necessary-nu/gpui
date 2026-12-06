@@ -59,14 +59,49 @@ impl TestWindow {
     }
 
     pub(crate) fn simulate_accessibility_activation(&self) {
-        let callbacks = self.state.borrow_mut().a11y_callbacks.take();
+        let callbacks = self.state.borrow().a11y_callbacks.clone();
         if let Some(callbacks) = callbacks {
             (callbacks.activation)();
-            self.state
-                .borrow_mut()
-                .a11y_callbacks
-                .get_or_insert(callbacks);
         }
+    }
+
+    /// Simulates a screen reader connecting through the platform adapter.
+    pub fn simulate_a11y_activation(&self) -> bool {
+        let callbacks = self.state.borrow().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            if let Some(initial) = (callbacks.activation)() {
+                self.state.borrow_mut().a11y_updates.push(initial);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Simulates a screen reader disconnecting through the platform adapter.
+    pub fn simulate_a11y_deactivation(&self) {
+        let callbacks = self.state.borrow().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            (callbacks.deactivation)();
+        }
+    }
+
+    /// Delivers a screen-reader action through the ordinary platform callback.
+    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) {
+        let callbacks = self.state.borrow().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            (callbacks.action)(request);
+        }
+    }
+
+    /// Drains the actual AccessKit updates delivered to the platform adapter.
+    pub fn take_a11y_updates(&self) -> Vec<accesskit::TreeUpdate> {
+        std::mem::take(&mut self.state.borrow_mut().a11y_updates)
+    }
+
+    /// Routing evidence only; native OS effects require a real window.
+    pub fn take_window_commands(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.state.borrow_mut().window_commands)
     }
 
     pub(crate) fn simulate_should_close(&self) -> bool {
