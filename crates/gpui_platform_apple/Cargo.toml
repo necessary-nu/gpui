@@ -23,6 +23,8 @@ test-support = ["gpui/test-support", "headless-renderer"]
 headless-renderer = ["gpui/headless-renderer"]
 runtime_shaders = []
 font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry", "dep:ttf-parser"]
+# IOSurface-backed BGRA buffers shared with a wgpu device on the Metal backend.
+wgpu = ["dep:wgpu", "dep:objc2-io-surface", "objc2-core-video/CVPixelBufferIOSurface", "objc2-core-video/objc2-io-surface", "objc2-metal/objc2-io-surface"]
 
 [dependencies]
 gpui.workspace = true
@@ -81,6 +83,8 @@ pathfinder_geometry = { workspace = true, optional = true }
 smallvec.workspace = true
 thiserror.workspace = true
 ttf-parser = { version = "0.25", optional = true }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"], optional = true }
+wgpu = { workspace = true, optional = true, features = ["metal"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.build-dependencies]
 cbindgen.workspace = true

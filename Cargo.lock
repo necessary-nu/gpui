@@ -2264,6 +2264,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-security",
@@ -2273,6 +2274,7 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "ttf-parser",
+ "wgpu",
  "zed-font-kit",
 ]
 
@@ -3841,6 +3843,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]

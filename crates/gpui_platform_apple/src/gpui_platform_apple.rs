@@ -11,6 +11,8 @@ pub mod keychain;
 mod metal_atlas;
 pub mod metal_renderer;
 pub mod process_info;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_surface;
 
 #[cfg(feature = "font-kit")]
 mod open_type;
