@@ -481,7 +481,13 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+        // On Apple platforms only the headless renderer uses wgpu, so it needs Metal.
+        let backends = if cfg!(target_vendor = "apple") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        };
+        Self::instance_with_backends(display, backends)
     }
 
     #[cfg(not(target_family = "wasm"))]
