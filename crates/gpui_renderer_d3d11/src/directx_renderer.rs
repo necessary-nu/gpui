@@ -117,6 +117,8 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    /// Whether a skipped app texture has been logged; this renderer skips them all.
+    logged_skipped_texture: bool,
 }
 
 /// Direct3D objects
@@ -283,6 +285,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            logged_skipped_texture: false,
         })
     }
 
@@ -545,7 +548,15 @@ impl D3D11Renderer {
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // The DirectX renderer accepts no app texture handles yet.
-                PrimitiveBatch::Textures(_) => Ok(()),
+                PrimitiveBatch::Textures(_) => {
+                    if !self.logged_skipped_texture {
+                        self.logged_skipped_texture = true;
+                        log::warn!(
+                            "Skipping an app texture: the DirectX renderer draws no app textures yet"
+                        );
+                    }
+                    Ok(())
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }

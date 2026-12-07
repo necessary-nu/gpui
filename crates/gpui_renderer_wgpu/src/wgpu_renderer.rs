@@ -3,15 +3,16 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintTexture, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, SharedGpuDevice, Size, get_gamma_correction_ratios, quad_depth,
-    quad_depth_scale,
+    ScaledPixels, Scene, SharedGpuDevice, SharedTexture, Size, get_gamma_correction_ratios,
+    quad_depth, quad_depth_scale,
 };
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
@@ -125,6 +126,31 @@ impl WgpuDevice {
     /// The device a window shares, if the window renders with wgpu.
     pub fn from_shared(shared: &SharedGpuDevice) -> Option<&Self> {
         shared.downcast_ref()
+    }
+
+    /// Wraps `view`, created on this device, for `Window::paint_texture`.
+    pub fn texture(&self, view: wgpu::TextureView) -> SharedTexture {
+        SharedTexture::new(WgpuTexture::new(Arc::clone(&self.device), view))
+    }
+}
+
+/// An app texture for `Window::paint_texture` on wgpu platforms: a view and the device
+/// it was created on.
+///
+/// The renderer needs the device to tell whether it can bind the view. wgpu cannot say
+/// which device a bare `wgpu::TextureView` belongs to: wgpu-core ids are only meaningful
+/// within the instance that issued them, so binding a view from another instance makes
+/// wgpu-core panic, or bind whichever view of its own has the same id. The renderer draws
+/// a texture only when `device` is the very device it renders with.
+pub struct WgpuTexture {
+    device: Arc<wgpu::Device>,
+    view: wgpu::TextureView,
+}
+
+impl WgpuTexture {
+    /// `view`, created on `device`.
+    pub fn new(device: Arc<wgpu::Device>, view: wgpu::TextureView) -> Self {
+        Self { device, view }
     }
 }
 
@@ -245,6 +271,8 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    /// Hashes of the app textures already logged as skipped, so each is logged once.
+    skipped_textures: RefCell<FxHashSet<u64>>,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     target_format: wgpu::TextureFormat,
@@ -1092,7 +1120,7 @@ impl WgpuRendererCore {
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(wgpu::ColorTargetState {
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                ..color_target.clone()
+                ..color_target
             })],
             false,
             &shader_module,
@@ -1200,14 +1228,14 @@ impl WgpuRenderer {
         self.core().is_some_and(|core| core.dual_source_blending)
     }
 
-    /// Returns `None` once GPU resources have been released by `destroy` or a pending
-    /// device recovery.
     /// The device and queue this renderer draws with, for the app to render the
     /// textures it paints with `Window::paint_texture`.
     pub fn gpu_device(&self) -> Option<SharedGpuDevice> {
         Some(SharedGpuDevice::new(self.core()?.wgpu_device()))
     }
 
+    /// Returns `None` once GPU resources have been released by `destroy` or a pending
+    /// device recovery.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
@@ -1437,6 +1465,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            skipped_textures: RefCell::default(),
             #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
             target_format,
             max_texture_size,
@@ -1884,12 +1913,45 @@ impl WgpuRendererCore {
         );
     }
 
-    /// Draws an app texture whose handle is a `wgpu::TextureView` created on this
-    /// renderer's device, and skips any other handle.
+    /// Draws an app texture whose handle is a [`WgpuTexture`] this renderer can sample,
+    /// and skips any other.
     fn draw_texture(&self, texture: &PaintTexture, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(view) = texture.texture.downcast_ref::<wgpu::TextureView>() else {
+        let Some(handle) = texture.texture.downcast_ref::<WgpuTexture>() else {
+            if let Some(view) = texture.texture.downcast_ref::<wgpu::TextureView>() {
+                self.skip_texture(
+                    view,
+                    "it is a bare wgpu::TextureView; wrap it with WgpuDevice::texture",
+                );
+            }
             return;
         };
+        if !Arc::ptr_eq(&handle.device, &self.resources().device) {
+            self.skip_texture(&handle.view, "it was created on another device");
+            return;
+        }
+        let Some(bind_group) = self.texture_bind_group(texture, &handle.view) else {
+            return;
+        };
+        pass.set_pipeline(&self.resources().pipelines.textures);
+        pass.set_bind_group(1, &bind_group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
+    /// The bind group that samples `view`, from this renderer's device, for `texture`, or
+    /// `None` when the view cannot be sampled: it lacks `TEXTURE_BINDING` usage, or binding
+    /// it fails validation, as a format the pipeline cannot filter does. Such a view is
+    /// skipped rather than drawn: a validation error would count toward the errors that
+    /// end the renderer.
+    fn texture_bind_group(
+        &self,
+        texture: &PaintTexture,
+        view: &wgpu::TextureView,
+    ) -> Option<wgpu::BindGroup> {
+        let usage = view.texture().usage();
+        if !usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+            self.skip_texture(view, &format!("its usage {usage:?} lacks TEXTURE_BINDING"));
+            return None;
+        }
         let resources = self.resources();
         let params = SurfaceParams {
             bounds: texture.bounds.into(),
@@ -1903,6 +1965,9 @@ impl WgpuRendererCore {
                     contents: bytemuck::bytes_of(&params),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
+        let scope = resources
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
         let bind_group = resources
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1923,9 +1988,21 @@ impl WgpuRendererCore {
                     },
                 ],
             });
-        pass.set_pipeline(&resources.pipelines.textures);
-        pass.set_bind_group(1, &bind_group, &[]);
-        pass.draw(0..4, 0..1);
+        // Native backends resolve the scope at once. The web resolves it later, so there a
+        // view that fails validation is still drawn and its error reported as before.
+        if let Some(Some(error)) = ready_now(scope.pop()) {
+            self.skip_texture(view, &error.to_string());
+            return None;
+        }
+        Some(bind_group)
+    }
+
+    /// Logs that `view` is skipped, the first time it is.
+    fn skip_texture(&self, view: &wgpu::TextureView, reason: &str) {
+        let key = BuildHasherDefault::<DefaultHasher>::default().hash_one(view.texture());
+        if self.skipped_textures.borrow_mut().insert(key) {
+            warn!("Skipping an app texture this renderer cannot sample: {reason}");
+        }
     }
 
     fn draw_sprites(
@@ -2981,6 +3058,16 @@ trait FrameQueries {
 
     /// Called right before each of the frame's render passes ends.
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
+}
+
+/// The output of `future` if it is ready without waiting.
+fn ready_now<T>(future: impl std::future::Future<Output = T>) -> Option<T> {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(output) => Some(output),
+        std::task::Poll::Pending => None,
+    }
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {

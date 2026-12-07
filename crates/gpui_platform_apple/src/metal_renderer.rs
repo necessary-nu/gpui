@@ -128,6 +128,8 @@ pub struct MetalRenderer {
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
+    /// Whether a skipped app texture has been logged; this renderer skips them all.
+    logged_skipped_texture: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -401,6 +403,7 @@ impl MetalRenderer {
             is_unified_memory,
             opaque,
             shows_native_views: false,
+            logged_skipped_texture: false,
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -820,7 +823,15 @@ impl MetalRenderer {
                 }
                 // App textures reach the Metal renderer as IOSurface-backed
                 // surfaces (`Window::paint_surface`); it accepts no texture handles.
-                PrimitiveBatch::Textures(_) => {}
+                PrimitiveBatch::Textures(_) => {
+                    if !self.logged_skipped_texture {
+                        self.logged_skipped_texture = true;
+                        log::warn!(
+                            "Skipping an app texture: the Metal renderer draws app textures \
+                             painted with Window::paint_surface, not Window::paint_texture"
+                        );
+                    }
+                }
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
