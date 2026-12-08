@@ -8,14 +8,14 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
-    WindowVisibility, point, px, size,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, CustomCursorId,
+    CustomCursorImage, ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor,
+    FrameRequestSource, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
+    SystemWindowTab, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowKind, WindowParams, WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -41,13 +41,14 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSBitmapFormat, NSBitmapImageRep, NSButton, NSColor, NSCursor, NSDeviceRGBColorSpace,
+    NSDragOperation, NSDraggingContext, NSDraggingImageComponent, NSDraggingImageComponentIconKey,
+    NSDraggingItem, NSEventModifierFlags, NSEventType, NSImage, NSPasteboardWriting,
+    NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -2836,6 +2837,112 @@ fn add_mouse_tracking_area(native_view: &NSView) {
     native_view.addTrackingArea(&tracking_area);
 }
 
+struct CustomCursorEntry {
+    cursor: Retained<NSCursor>,
+    fallback: CursorStyle,
+}
+
+thread_local! {
+    static CUSTOM_CURSORS: std::cell::RefCell<std::collections::HashMap<CustomCursorId, CustomCursorEntry>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+static NEXT_CUSTOM_CURSOR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Registers a Retina-aware custom `NSCursor` from straight RGBA8 pixel data.
+///
+/// # Safety
+/// Must be called on the AppKit main thread.
+pub(crate) unsafe fn register_custom_cursor(image: CustomCursorImage) -> CustomCursorId {
+    let expected_len = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if image.width == 0
+        || image.height == 0
+        || !image.scale_factor.is_finite()
+        || image.scale_factor <= 0.0
+        || expected_len != Some(image.rgba.len())
+    {
+        return CustomCursorId(0);
+    }
+
+    let logical_w = f64::from(image.width) / f64::from(image.scale_factor);
+    let logical_h = f64::from(image.height) / f64::from(image.scale_factor);
+    let hotspot_x = f64::from(image.hotspot_x).clamp(0.0, logical_w);
+    let hotspot_y = f64::from(image.hotspot_y).clamp(0.0, logical_h);
+
+    // SAFETY: Caller guarantees AppKit main-thread access. Passing `null_mut()`
+    // for `planes` instructs `NSBitmapImageRep` to allocate its own RGBA8
+    // backing buffer of `height * bytes_per_row` bytes, into which we copy
+    // exactly `image.rgba.len()` validated bytes.
+    let cursor = unsafe {
+        let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            ptr::null_mut(),
+            image.width as NSInteger,
+            image.height as NSInteger,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat::AlphaNonpremultiplied,
+            (image.width * 4) as NSInteger,
+            32,
+        );
+        let Some(rep) = rep else {
+            return CustomCursorId(0);
+        };
+        let dst = rep.bitmapData();
+        if dst.is_null() {
+            return CustomCursorId(0);
+        }
+        ptr::copy_nonoverlapping(image.rgba.as_ptr(), dst, image.rgba.len());
+        let logical_size = NSSize::new(logical_w, logical_h);
+        rep.setSize(logical_size);
+
+        let ns_image = NSImage::initWithSize(NSImage::alloc(), logical_size);
+        ns_image.addRepresentation(&rep);
+        NSCursor::initWithImage_hotSpot(
+            NSCursor::alloc(),
+            &ns_image,
+            NSPoint::new(hotspot_x, hotspot_y),
+        )
+    };
+
+    let id =
+        CustomCursorId(NEXT_CUSTOM_CURSOR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let fallback = match image.fallback {
+        CursorStyle::Custom(_) => CursorStyle::Arrow,
+        other => other,
+    };
+    CUSTOM_CURSORS.with(|map| {
+        map.borrow_mut()
+            .insert(id, CustomCursorEntry { cursor, fallback });
+    });
+    id
+}
+
+/// Releases a previously registered custom `NSCursor`.
+///
+/// # Safety
+/// Must be called on the AppKit main thread.
+pub(crate) unsafe fn unregister_custom_cursor(id: CustomCursorId) {
+    CUSTOM_CURSORS.with(|map| {
+        map.borrow_mut().remove(&id);
+    });
+}
+
+/// Resolves a live `NSCursor` pointer back to its registered [`CustomCursorId`], if any.
+pub(crate) fn custom_cursor_for_ptr(cursor_ptr: *mut AnyObject) -> Option<CustomCursorId> {
+    CUSTOM_CURSORS.with(|map| {
+        map.borrow().iter().find_map(|(&id, entry)| {
+            let entry_ptr = Retained::as_ptr(&entry.cursor).cast::<AnyObject>();
+            ptr::eq(entry_ptr, cursor_ptr).then_some(id)
+        })
+    })
+}
+
 /// # Safety
 ///
 /// Must be called on the AppKit main thread.
@@ -2876,6 +2983,23 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            CursorStyle::Custom(id) => {
+                let custom = CUSTOM_CURSORS.with(|map| {
+                    map.borrow().get(&id).map(|entry| {
+                        (
+                            Retained::as_ptr(&entry.cursor)
+                                .cast::<AnyObject>()
+                                .cast_mut(),
+                            entry.fallback,
+                        )
+                    })
+                });
+                match custom {
+                    Some((ptr, _)) if !ptr.is_null() => ptr,
+                    Some((_, fallback)) => native_cursor(fallback),
+                    None => msg_send![class!(NSCursor), arrowCursor],
+                }
+            }
         }
     }
 }
@@ -4499,6 +4623,42 @@ mod tests {
                 ];
                 assert_eq!(display_id_for_screen(screen), Some(display_id));
             }
+        });
+    }
+
+    #[test]
+    fn custom_cursor_registration_roundtrip() {
+        autoreleasepool(|_| unsafe {
+            let invalid = register_custom_cursor(CustomCursorImage {
+                rgba: vec![0; 4],
+                width: 4,
+                height: 4,
+                scale_factor: 2.0,
+                hotspot_x: 1.0,
+                hotspot_y: 1.0,
+                svg: None,
+                fallback: CursorStyle::Crosshair,
+            });
+            assert_eq!(invalid, CustomCursorId(0));
+
+            let id = register_custom_cursor(CustomCursorImage {
+                rgba: vec![255; 48 * 48 * 4],
+                width: 48,
+                height: 48,
+                scale_factor: 2.0,
+                hotspot_x: 4.0,
+                hotspot_y: 4.0,
+                svg: None,
+                fallback: CursorStyle::Crosshair,
+            });
+            assert_ne!(id, CustomCursorId(0));
+
+            let ptr = native_cursor(CursorStyle::Custom(id));
+            assert!(!ptr.is_null());
+            assert_eq!(custom_cursor_for_ptr(ptr), Some(id));
+
+            unregister_custom_cursor(id);
+            assert_eq!(custom_cursor_for_ptr(ptr), None);
         });
     }
 

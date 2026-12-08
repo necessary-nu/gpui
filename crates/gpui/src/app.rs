@@ -3272,6 +3272,28 @@ impl App {
         self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
     }
 
+    /// Registers a custom hardware cursor image with the active platform.
+    ///
+    /// Returns [`CursorStyle::Custom`] on platforms that support native custom
+    /// cursors (for example macOS `NSCursor` and Web CSS `url(...)`), or
+    /// `image.fallback` on platforms that do not.
+    pub fn register_custom_cursor(&self, image: crate::CustomCursorImage) -> CursorStyle {
+        let fallback = image.fallback;
+        let id = self.platform.register_custom_cursor(image);
+        if id.0 == 0 {
+            fallback
+        } else {
+            CursorStyle::Custom(id)
+        }
+    }
+
+    /// Releases a previously registered custom hardware cursor.
+    pub fn unregister_custom_cursor(&self, style: CursorStyle) {
+        if let CursorStyle::Custom(id) = style {
+            self.platform.unregister_custom_cursor(id);
+        }
+    }
+
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
         if self.active_drag.is_some() {

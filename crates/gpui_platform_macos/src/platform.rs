@@ -1080,12 +1080,19 @@ impl Platform for MacPlatform {
         };
         // AppKit's cursor for this app, mapped back to the style GPUI would
         // have set it from. `None` when it is not one GPUI sets.
-        let current_cursor = Retained::as_ptr(&NSCursor::currentCursor()).cast::<AnyObject>();
-        let current_cursor_style = CursorStyle::iter().find(|style| {
-            // SAFETY: The platform is only used on the main thread.
-            let cursor = unsafe { crate::window::native_cursor(*style) };
-            ptr::eq(cursor, current_cursor)
-        });
+        let current_cursor = Retained::as_ptr(&NSCursor::currentCursor())
+            .cast::<AnyObject>()
+            .cast_mut();
+        let current_cursor_style = CursorStyle::iter()
+            .filter(|style| !matches!(style, CursorStyle::Custom(_)))
+            .find(|style| {
+                // SAFETY: The platform is only used on the main thread.
+                let cursor = unsafe { crate::window::native_cursor(*style) };
+                ptr::eq(cursor, current_cursor)
+            })
+            .or_else(|| {
+                crate::window::custom_cursor_for_ptr(current_cursor).map(CursorStyle::Custom)
+            });
         serde_json::json!({
             "current_cursor_style": current_cursor_style,
             "app_is_active": app.isActive(),
@@ -1218,6 +1225,16 @@ impl Platform for MacPlatform {
         unsafe {
             set_active_window_cursor_style(style);
         }
+    }
+
+    fn register_custom_cursor(&self, image: gpui::CustomCursorImage) -> gpui::CustomCursorId {
+        // SAFETY: `MacPlatform` is created and used on the AppKit main thread.
+        unsafe { crate::window::register_custom_cursor(image) }
+    }
+
+    fn unregister_custom_cursor(&self, id: gpui::CustomCursorId) {
+        // SAFETY: `MacPlatform` is created and used on the AppKit main thread.
+        unsafe { crate::window::unregister_custom_cursor(id) }
     }
 
     fn hide_cursor_until_mouse_moves(&self) {

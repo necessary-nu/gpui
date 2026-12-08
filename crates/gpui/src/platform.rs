@@ -564,6 +564,19 @@ pub trait Platform: 'static {
 
     fn set_cursor_style(&self, style: CursorStyle);
 
+    /// Registers a custom hardware cursor image and returns an opaque handle.
+    ///
+    /// Platforms without custom cursor support return `CustomCursorId(0)`.
+    fn register_custom_cursor(&self, image: CustomCursorImage) -> CustomCursorId {
+        let _ = image;
+        CustomCursorId(0)
+    }
+
+    /// Releases a previously registered custom hardware cursor.
+    fn unregister_custom_cursor(&self, id: CustomCursorId) {
+        let _ = id;
+    }
+
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.
     fn hide_cursor_until_mouse_moves(&self);
@@ -3154,6 +3167,31 @@ impl From<&str> for PromptButton {
     }
 }
 
+/// Opaque handle to a registered custom hardware cursor image.
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct CustomCursorId(pub u64);
+
+/// Straight RGBA8 custom cursor bitmap and logical hotspot for platform cursor registration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomCursorImage {
+    /// Straight (non-premultiplied) RGBA8 pixel data (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+    /// Physical bitmap width in pixels.
+    pub width: u32,
+    /// Physical bitmap height in pixels.
+    pub height: u32,
+    /// Scale factor relating physical bitmap pixels to logical points (for example `2.0` for Retina).
+    pub scale_factor: f32,
+    /// Cursor hotspot X coordinate in logical points from the top-left corner.
+    pub hotspot_x: f32,
+    /// Cursor hotspot Y coordinate in logical points from the top-left corner.
+    pub hotspot_y: f32,
+    /// Optional SVG representation for platforms (such as web) that prefer vector CSS cursors.
+    pub svg: Option<String>,
+    /// Built-in semantic fallback cursor used when custom cursor registration is unavailable.
+    pub fallback: CursorStyle,
+}
+
 /// The style of the cursor (pointer)
 #[derive(
     Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, EnumIter,
@@ -3242,6 +3280,9 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    /// A custom hardware cursor previously registered via [`App::register_custom_cursor`].
+    Custom(CustomCursorId),
 }
 
 /// A clipboard item that should be copied to the clipboard

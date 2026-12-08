@@ -10,11 +10,12 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    ClipboardReadError, ClipboardString, CursorStyle, CustomCursorId, CustomCursorImage,
+    DummyKeyboardMapper, ForegroundExecutor, GestureTuning, Image, ImageFormat, Keymap, Menu,
+    MenuItem, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow,
+    ScrollPhysics, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -43,7 +44,9 @@ pub struct WebPlatform {
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<String>>,
+    custom_cursors: RefCell<std::collections::HashMap<CustomCursorId, String>>,
+    next_custom_cursor_id: Cell<u64>,
     gestures: Rc<WebGestures>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
 }
@@ -183,7 +186,7 @@ impl WebPlatform {
             Rc::new(WebDisplay::new(browser_window.clone()));
 
         let cursor_visible = Rc::new(Cell::new(true));
-        let last_cursor_css = Rc::new(Cell::new("default"));
+        let last_cursor_css = Rc::new(RefCell::new("default".to_owned()));
         let cursor_restore_listeners = cursor_restore_listeners(
             &browser_window,
             cursor_visible.clone(),
@@ -208,6 +211,8 @@ impl WebPlatform {
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
             cursor_visible,
             last_cursor_css,
+            custom_cursors: RefCell::new(std::collections::HashMap::new()),
+            next_custom_cursor_id: Cell::new(1),
             gestures,
             _cursor_restore_listeners: cursor_restore_listeners,
         }
@@ -574,34 +579,43 @@ impl Platform for WebPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let css_cursor = match style {
-            CursorStyle::Arrow => "default",
-            CursorStyle::IBeam => "text",
-            CursorStyle::Crosshair => "crosshair",
-            CursorStyle::ClosedHand => "grabbing",
-            CursorStyle::OpenHand => "grab",
-            CursorStyle::PointingHand => "pointer",
-            CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
-                "ew-resize"
-            }
-            CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => {
-                "ns-resize"
-            }
-            CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
-            CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
-            CursorStyle::ResizeColumn => "col-resize",
-            CursorStyle::ResizeRow => "row-resize",
-            CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
-            CursorStyle::OperationNotAllowed => "not-allowed",
-            CursorStyle::DragLink => "alias",
-            CursorStyle::DragCopy => "copy",
-            CursorStyle::ContextualMenu => "context-menu",
+        let css_cursor: std::borrow::Cow<'static, str> = match style {
+            CursorStyle::Custom(id) => self
+                .custom_cursors
+                .borrow()
+                .get(&id)
+                .cloned()
+                .map(std::borrow::Cow::Owned)
+                .unwrap_or(std::borrow::Cow::Borrowed("default")),
+            other => std::borrow::Cow::Borrowed(builtin_cursor_css(other)),
         };
 
-        self.last_cursor_css.set(css_cursor);
+        self.last_cursor_css.replace(css_cursor.to_string());
         if self.cursor_visible.get() {
-            set_body_cursor(&self.browser_window, css_cursor);
+            set_body_cursor(&self.browser_window, &css_cursor);
         }
+    }
+
+    fn register_custom_cursor(&self, image: CustomCursorImage) -> CustomCursorId {
+        let fallback_css = builtin_cursor_css(image.fallback);
+        let css = if let Some(svg) = image.svg.as_deref() {
+            let encoded = percent_encode_svg_data_uri(svg);
+            format!(
+                "url(\"data:image/svg+xml,{encoded}\") {:.1} {:.1}, {fallback_css}",
+                image.hotspot_x, image.hotspot_y
+            )
+        } else {
+            fallback_css.to_owned()
+        };
+        let next = self.next_custom_cursor_id.get();
+        self.next_custom_cursor_id.set(next.wrapping_add(1).max(1));
+        let id = CustomCursorId(next);
+        self.custom_cursors.borrow_mut().insert(id, css);
+        id
+    }
+
+    fn unregister_custom_cursor(&self, id: CustomCursorId) {
+        self.custom_cursors.borrow_mut().remove(&id);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -790,10 +804,59 @@ fn log_clipboard_entry_error(mime_type: &str, error: &JsValue) {
     );
 }
 
+fn builtin_cursor_css(style: CursorStyle) -> &'static str {
+    match style {
+        CursorStyle::Arrow | CursorStyle::Custom(_) => "default",
+        CursorStyle::IBeam => "text",
+        CursorStyle::Crosshair => "crosshair",
+        CursorStyle::ClosedHand => "grabbing",
+        CursorStyle::OpenHand => "grab",
+        CursorStyle::PointingHand => "pointer",
+        CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
+            "ew-resize"
+        }
+        CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => "ns-resize",
+        CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
+        CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
+        CursorStyle::ResizeColumn => "col-resize",
+        CursorStyle::ResizeRow => "row-resize",
+        CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
+        CursorStyle::OperationNotAllowed => "not-allowed",
+        CursorStyle::DragLink => "alias",
+        CursorStyle::DragCopy => "copy",
+        CursorStyle::ContextualMenu => "context-menu",
+    }
+}
+
+fn percent_encode_svg_data_uri(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len() + 32);
+    for byte in svg.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'/'
+            | b':'
+            | b'='
+            | b','
+            | b';' => out.push(char::from(byte)),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
 fn cursor_restore_listeners(
     browser_window: &web_sys::Window,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<String>>,
 ) -> Vec<EventListenerHandle> {
     let mut handles = Vec::new();
     let Some(document) = browser_window.document() else {
@@ -809,7 +872,7 @@ fn cursor_restore_listeners(
             event_name,
             move |_event: JsValue| {
                 if !cursor_visible.replace(true) {
-                    set_body_cursor(&browser_window, last_cursor_css.get());
+                    set_body_cursor(&browser_window, &last_cursor_css.borrow());
                 }
             },
         ));
