@@ -72,7 +72,8 @@ use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
-    ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
+    ClipboardKind, ClipboardReadError, CursorStyle, DispatchPhase, DisplayChanges, DisplayEvent,
+    DisplayId,
     EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
     Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
@@ -3199,6 +3200,28 @@ impl App {
         entries: Vec<SmallVec<[PathBuf; 2]>>,
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         self.platform.update_jump_list(menus, entries)
+    }
+
+    /// Registers a custom hardware cursor image with the active platform.
+    ///
+    /// Returns [`CursorStyle::Custom`] on platforms that support native custom
+    /// cursors (for example macOS `NSCursor` and Web CSS `url(...)`), or
+    /// `image.fallback` on platforms that do not.
+    pub fn register_custom_cursor(&self, image: crate::CustomCursorImage) -> CursorStyle {
+        let fallback = image.fallback;
+        let id = self.platform.register_custom_cursor(image);
+        if id.0 == 0 {
+            fallback
+        } else {
+            CursorStyle::Custom(id)
+        }
+    }
+
+    /// Releases a previously registered custom hardware cursor.
+    pub fn unregister_custom_cursor(&self, style: CursorStyle) {
+        if let CursorStyle::Custom(id) = style {
+            self.platform.unregister_custom_cursor(id);
+        }
     }
 
     /// Set the prompt renderer for GPUI. This will replace the default or platform specific

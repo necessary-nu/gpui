@@ -99,7 +99,8 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
         | CursorStyle::ClosedHand
         | CursorStyle::OpenHand
         | CursorStyle::DragCopy
-        | CursorStyle::ContextualMenu => IDC_ARROW,
+        | CursorStyle::ContextualMenu
+        | CursorStyle::Custom(_) => IDC_ARROW,
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => IDC_IBEAM,
         CursorStyle::Crosshair => IDC_CROSS,
         CursorStyle::PointingHand | CursorStyle::DragLink => IDC_HAND,
