@@ -62,7 +62,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLTypes",
 ] }
 objc2-quartz-core = { workspace = true, features = ["CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
-objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"], optional = true }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "objc2-core-foundation"], optional = true }
 parking_lot.workspace = true
 wgpu = { workspace = true, optional = true, features = ["metal"] }
 

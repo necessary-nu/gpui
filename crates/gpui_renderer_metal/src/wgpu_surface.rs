@@ -123,6 +123,18 @@ impl WgpuSurfaceBuffer {
     pub fn pixel_buffer(&self) -> CFRetained<CVPixelBuffer> {
         self.pixel_buffer.clone()
     }
+
+    /// Whether a frame that may still be reading this buffer is in flight, on GPUI's
+    /// renderer or the window server. Rendering into it then may tear that frame.
+    pub fn is_in_use(&self) -> bool {
+        CVPixelBufferGetIOSurface(Some(&self.pixel_buffer)).is_some_and(|surface| surface.is_in_use())
+    }
+
+    /// The buffer's system-wide IOSurface id, which `IOSurfaceLookup` resolves while
+    /// anything keeps the surface alive.
+    pub fn surface_id(&self) -> Option<u32> {
+        CVPixelBufferGetIOSurface(Some(&self.pixel_buffer)).map(|surface| surface.id())
+    }
 }
 
 fn new_bgra_pixel_buffer(width: usize, height: usize) -> Result<CFRetained<CVPixelBuffer>> {
