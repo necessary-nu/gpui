@@ -11,7 +11,12 @@ use objc2_core_video::{
 use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
+use std::collections::BTreeMap;
 use std::ptr;
+use std::sync::Mutex;
+
+/// How many frames in flight sample each IOSurface, by IOSurface id.
+static SAMPLED: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
 
 /// An IOSurface-backed `kCVPixelFormatType_32BGRA` pixel buffer whose memory is
 /// also a `Bgra8Unorm` texture on a wgpu device using the Metal backend.
@@ -124,10 +129,21 @@ impl WgpuSurfaceBuffer {
         self.pixel_buffer.clone()
     }
 
-    /// Whether a frame that may still be reading this buffer is in flight, on GPUI's
-    /// renderer or the window server. Rendering into it then may tear that frame.
+    /// Whether a frame GPUI's Metal renderer drew with this buffer is still in flight.
+    /// Rendering into the buffer then may tear that frame.
     pub fn is_in_use(&self) -> bool {
-        CVPixelBufferGetIOSurface(Some(&self.pixel_buffer)).is_some_and(|surface| surface.is_in_use())
+        self.surface_id().is_some_and(|id| {
+            SAMPLED
+                .lock()
+                .map_or(true, |sampled| sampled.contains_key(&id))
+        })
+    }
+
+    /// Counts this buffer in use, as a frame in flight that samples it does, until the
+    /// returned guard drops.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_in_use(&self) -> SampledSurfaces {
+        SampledSurfaces::mark_ids(self.surface_id().into_iter().collect())
     }
 
     /// The buffer's system-wide IOSurface id, which `IOSurfaceLookup` resolves while
@@ -170,4 +186,44 @@ fn new_bgra_pixel_buffer(width: usize, height: usize) -> Result<CFRetained<CVPix
         ptr::NonNull::new(pixel_buffer).context("retrieving the BGRA pixel buffer")?;
     // SAFETY: The successful create call transfers ownership of this non-null buffer.
     Ok(unsafe { CFRetained::from_raw(pixel_buffer) })
+}
+
+/// The IOSurfaces a frame samples, each counted in use until the frame completes, so an app
+/// that renders into a surface can see that a frame may still be reading it.
+pub struct SampledSurfaces(Vec<u32>);
+
+impl SampledSurfaces {
+    pub(crate) fn mark(surfaces: &[gpui::PaintSurface]) -> Self {
+        Self::mark_ids(
+            surfaces
+                .iter()
+                .filter_map(|surface| CVPixelBufferGetIOSurface(Some(&surface.image_buffer)))
+                .map(|surface| surface.id())
+                .collect(),
+        )
+    }
+
+    fn mark_ids(ids: Vec<u32>) -> Self {
+        if let Ok(mut sampled) = SAMPLED.lock() {
+            for id in &ids {
+                *sampled.entry(*id).or_default() += 1;
+            }
+        }
+        Self(ids)
+    }
+}
+
+impl Drop for SampledSurfaces {
+    fn drop(&mut self) {
+        if let Ok(mut sampled) = SAMPLED.lock() {
+            for id in &self.0 {
+                if let Some(count) = sampled.get_mut(id) {
+                    *count -= 1;
+                    if *count == 0 {
+                        sampled.remove(id);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -558,7 +558,7 @@ impl MetalRenderer {
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
         #[cfg(feature = "wgpu")]
-        let sampled_surfaces = SampledSurfaces::mark(scene);
+        let sampled_surfaces = crate::wgpu_surface::SampledSurfaces::mark(&scene.surfaces);
         #[cfg(not(feature = "wgpu"))]
         let sampled_surfaces = ();
         let frame_resources = Cell::new(Some((
@@ -1915,35 +1915,6 @@ pub fn bgra_surface_from_rgba(
         );
     }
     Ok(image_buffer)
-}
-
-/// The IOSurfaces a frame samples, each counted in use until the frame completes, so an app
-/// that renders into a surface can see that the window may still be reading it.
-#[cfg(feature = "wgpu")]
-struct SampledSurfaces(Vec<CFRetained<objc2_io_surface::IOSurfaceRef>>);
-
-#[cfg(feature = "wgpu")]
-impl SampledSurfaces {
-    fn mark(scene: &Scene) -> Self {
-        let surfaces = scene
-            .surfaces
-            .iter()
-            .filter_map(|surface| {
-                objc2_core_video::CVPixelBufferGetIOSurface(Some(&surface.image_buffer))
-            })
-            .inspect(|surface| surface.increment_use_count())
-            .collect();
-        Self(surfaces)
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl Drop for SampledSurfaces {
-    fn drop(&mut self) {
-        for surface in &self.0 {
-            surface.decrement_use_count();
-        }
-    }
 }
 
 #[cfg(test)]
