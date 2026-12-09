@@ -525,6 +525,10 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        // Textures the cache made for surfaces no longer painted keep their IOSurfaces alive
+        // until the cache is flushed, so surfaces an app replaces each frame, as during a
+        // live resize, would otherwise accumulate.
+        self.core_video_texture_cache.flush(0);
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -553,10 +557,19 @@ impl MetalRenderer {
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        #[cfg(feature = "wgpu")]
+        let sampled_surfaces = SampledSurfaces::mark(scene);
+        #[cfg(not(feature = "wgpu"))]
+        let sampled_surfaces = ();
+        let frame_resources = Cell::new(Some((
+            writer.finish(),
+            surface_textures,
+            atlas_frame,
+            sampled_surfaces,
+        )));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures, atlas_frame)) =
+                if let Some((instance_buffer, _surface_textures, atlas_frame, _sampled_surfaces)) =
                     frame_resources.take()
                 {
                     drop(atlas_frame);
@@ -1902,6 +1915,35 @@ pub fn bgra_surface_from_rgba(
         );
     }
     Ok(image_buffer)
+}
+
+/// The IOSurfaces a frame samples, each counted in use until the frame completes, so an app
+/// that renders into a surface can see that the window may still be reading it.
+#[cfg(feature = "wgpu")]
+struct SampledSurfaces(Vec<CFRetained<objc2_io_surface::IOSurfaceRef>>);
+
+#[cfg(feature = "wgpu")]
+impl SampledSurfaces {
+    fn mark(scene: &Scene) -> Self {
+        let surfaces = scene
+            .surfaces
+            .iter()
+            .filter_map(|surface| {
+                objc2_core_video::CVPixelBufferGetIOSurface(Some(&surface.image_buffer))
+            })
+            .inspect(|surface| surface.increment_use_count())
+            .collect();
+        Self(surfaces)
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl Drop for SampledSurfaces {
+    fn drop(&mut self) {
+        for surface in &self.0 {
+            surface.decrement_use_count();
+        }
+    }
 }
 
 #[cfg(test)]

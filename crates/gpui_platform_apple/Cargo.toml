@@ -83,7 +83,7 @@ pathfinder_geometry = { workspace = true, optional = true }
 smallvec.workspace = true
 thiserror.workspace = true
 ttf-parser = { version = "0.25", optional = true }
-objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"], optional = true }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "objc2-core-foundation"], optional = true }
 wgpu = { workspace = true, optional = true, features = ["metal"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.build-dependencies]
