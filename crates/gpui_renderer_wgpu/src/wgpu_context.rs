@@ -454,9 +454,16 @@ impl WgpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
-        let required_limits = base_limits
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+        // Ask for WebGPU's default limits wherever the adapter supports them, never less
+        // than the base: apps that draw into textures on this device with compute
+        // pipelines, such as Vello's eight storage buffers per stage, need more than the
+        // downlevel defaults allow.
+        let adapter_limits = adapter.limits();
+        let required_limits = wgpu::Limits::default()
+            .or_worse_values_from(&adapter_limits)
+            .or_better_values_from(&base_limits)
+            .using_resolution(adapter_limits.clone())
+            .using_alignment(adapter_limits);
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
