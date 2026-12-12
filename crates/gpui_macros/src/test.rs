@@ -181,13 +181,16 @@ impl TestHarness {
             .into_iter()
             .rev()
             .fold(call, |call, (cx, app)| quote!(#cx.update(|#app| #call)));
-        let binding = result.as_ref().map(|name| quote!(let #name =));
+        let call = match &result {
+            Some(name) => quote!(let #name = #call;),
+            None => quote!(::gpui::assert_test_result(#call);),
+        };
 
         // Keep every context's refcounts alive while the runtime cancels pending
         // tasks: they can hold entity handles even after all runnable work has stopped.
         quote! {
             #setup
-            #binding #call;
+            #call
             #teardown
             runtime.finish();
             #result

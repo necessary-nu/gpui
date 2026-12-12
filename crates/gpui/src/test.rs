@@ -41,6 +41,7 @@ use proptest::prelude::{Just, Strategy, any};
 use std::{
     panic::{self, RefUnwindSafe, UnwindSafe},
     pin::Pin,
+    process::{ExitCode, Termination},
 };
 
 pub(crate) fn new_runtime(seed: u64) -> TestRuntime {
@@ -146,6 +147,21 @@ pub fn run_test(
                 }
             }
         }
+    }
+}
+
+/// Fails the test, as `#[test]` does, when a test function returns a value
+/// that reports failure, such as an `Err`.
+///
+/// Panicking inside [`run_test`]'s callback lets a returned failure be
+/// retried and reported like a panic.
+/// This is intended for use with the `gpui::test` macro
+/// and generally should not be used directly.
+pub fn assert_test_result<T: Termination>(result: T) {
+    if result.report() != ExitCode::SUCCESS {
+        panic!(
+            "the test returned a termination value with a non-zero status code, which indicates a failure"
+        );
     }
 }
 

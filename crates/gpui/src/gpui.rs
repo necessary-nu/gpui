@@ -323,8 +323,8 @@ pub use svg_renderer::{
 pub use taffy::{AvailableSpace, LayoutId};
 #[cfg(any(test, feature = "test-support"))]
 pub use test::{
-    Observation, TestBackgroundExecutorExt, TestEntityExt, apply_seed_to_proptest_config, observe,
-    run_test, run_test_once, seed_strategy,
+    Observation, TestBackgroundExecutorExt, TestEntityExt, apply_seed_to_proptest_config,
+    assert_test_result, observe, run_test, run_test_once, seed_strategy,
 };
 pub use text_system::{
     Boundary, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DecorationRun, FallbackFontClass,
