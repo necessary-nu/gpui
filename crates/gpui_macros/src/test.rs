@@ -195,7 +195,10 @@ fn generate_test_function(
                     &mut |dispatcher, _seed| {
                         let exec = std::sync::Arc::new(dispatcher.clone());
                         #cx_vars
-                        ::gpui::ForegroundExecutor::new(exec.clone()).block_test(#inner_fn_name(#inner_fn_args));
+                        ::gpui::assert_test_result(
+                            ::gpui::ForegroundExecutor::new(exec.clone())
+                                .block_test(#inner_fn_name(#inner_fn_args)),
+                        );
                         drop(exec);
                         #cx_teardowns
                         // Ideally we would only drop cancelled tasks, that way we could detect leaks due to task <-> entity
@@ -287,7 +290,7 @@ fn generate_test_function(
                     #max_retries,
                     &mut |dispatcher, _seed| {
                         #cx_vars
-                        #inner_fn_name(#inner_fn_args);
+                        ::gpui::assert_test_result(#inner_fn_name(#inner_fn_args));
                         #cx_teardowns
                         // Ideally we would only drop cancelled tasks, that way we could detect leaks due to task <-> entity
                         // cycles as cancelled tasks will be dropped properly once they runnable gets run again

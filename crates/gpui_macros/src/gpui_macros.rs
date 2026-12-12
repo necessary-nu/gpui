@@ -166,6 +166,10 @@ pub fn box_shadow_style_methods(input: TokenStream) -> TokenStream {
 /// Using the same `StdRng` for behavior in your test will allow you to exercise a wide
 /// variety of scenarios and interleavings just by changing the seed.
 ///
+/// Like a `#[test]` function, the test can return any type that implements
+/// [`std::process::Termination`], such as `Result<(), E>`. Returning an `Err` fails the
+/// test, and `retries` and `on_failure` treat it like a panic.
+///
 /// # Arguments
 ///
 /// - `#[gpui::test]` with no arguments runs once with the seed `0` or `SEED` env var if set.
