@@ -19,7 +19,8 @@ use unicode_segmentation::UnicodeSegmentation;
 pub enum CanvasFontFallback {
     /// Use only fonts loaded into GPUI.
     Disabled,
-    /// Use Canvas for eligible emoji, including missing text-presentation symbols.
+    /// Use Canvas for eligible emoji, including missing text-presentation symbols,
+    /// and for standalone symbols such as `⌘`, `◆` or `∅` that the loaded fonts lack.
     #[default]
     Emoji,
     /// Also allow approximate independent rendering of eligible horizontal CJK text.
@@ -28,20 +29,32 @@ pub enum CanvasFontFallback {
 
 impl CanvasFontFallback {
     #[cfg(any(target_family = "wasm", test))]
-    pub(crate) fn allows(self, is_emoji: bool) -> bool {
+    pub(crate) fn allows(self, class: CanvasFallbackClass) -> bool {
         match self {
             Self::Disabled => false,
-            Self::Emoji => is_emoji,
+            Self::Emoji => class != CanvasFallbackClass::Cjk,
             Self::EmojiAndCjk => true,
         }
     }
 }
 
+/// What makes a grapheme independently renderable by Canvas.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CanvasFallbackClass {
+    /// An emoji-capable grapheme, independent of its presentation.
+    Emoji,
+    /// A standalone symbol outside the emoji set. Symbols join no neighbour, so
+    /// rendering one alone matches shaping it in its run.
+    Symbol,
+    /// A horizontal CJK grapheme, rendered approximately.
+    Cjk,
+}
+
 /// A supported grapheme assumed to be independently renderable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CanvasFallback {
-    /// Whether this is an emoji-capable grapheme, independent of its presentation.
-    pub is_emoji: bool,
+    /// Why the grapheme is eligible.
+    pub class: CanvasFallbackClass,
     /// Whether to request emoji presentation instead of ordinary text presentation.
     pub emoji_presentation: bool,
 }
@@ -59,15 +72,41 @@ pub fn classify_canvas_fallback(grapheme: &str) -> Option<CanvasFallback> {
 
     if is_cjk(grapheme) {
         Some(CanvasFallback {
-            is_emoji: false,
+            class: CanvasFallbackClass::Cjk,
             emoji_presentation: false,
         })
-    } else {
-        classify_emoji(grapheme).map(|emoji_presentation| CanvasFallback {
-            is_emoji: true,
+    } else if let Some(emoji_presentation) = classify_emoji(grapheme) {
+        Some(CanvasFallback {
+            class: CanvasFallbackClass::Emoji,
             emoji_presentation,
         })
+    } else {
+        is_symbol(grapheme).then_some(CanvasFallback {
+            class: CanvasFallbackClass::Symbol,
+            emoji_presentation: false,
+        })
     }
+}
+
+/// One Common-script symbol (math, currency or other), optionally followed by
+/// the text-presentation selector. Letters, marks and punctuation stay on Cosmic,
+/// emoji characters keep the emoji policy, and the CJK symbol blocks keep the
+/// CJK policy.
+fn is_symbol(grapheme: &str) -> bool {
+    let mut characters = grapheme.chars();
+    let Some(base) = characters.next() else {
+        return false;
+    };
+    base.script() == Script::Common
+        && !base.is_emoji_char()
+        && !matches!(base, '\u{2e80}'..='\u{33ff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}')
+        && matches!(
+            base.general_category(),
+            GeneralCategory::MathSymbol
+                | GeneralCategory::CurrencySymbol
+                | GeneralCategory::OtherSymbol
+        )
+        && matches!(characters.as_str(), "" | "\u{fe0e}")
 }
 
 fn is_cjk(grapheme: &str) -> bool {
@@ -243,18 +282,69 @@ mod tests {
             ("🕸\u{fe0f}", true),
             ("©", true),
             ("❤︎", true),
+            ("⌘", true),
+            ("◆", true),
+            ("∅", true),
+            ("✓", true),
             ("中", false),
             ("か\u{3099}", false),
             ("각", false),
         ] {
             let fallback = classify_canvas_fallback(grapheme).expect("eligible grapheme");
-            assert!(!CanvasFontFallback::Disabled.allows(fallback.is_emoji));
+            assert!(!CanvasFontFallback::Disabled.allows(fallback.class));
             assert_eq!(
-                CanvasFontFallback::Emoji.allows(fallback.is_emoji),
+                CanvasFontFallback::Emoji.allows(fallback.class),
                 allowed,
                 "{grapheme:?}",
             );
-            assert!(CanvasFontFallback::EmojiAndCjk.allows(fallback.is_emoji));
+            assert!(CanvasFontFallback::EmojiAndCjk.allows(fallback.class));
+        }
+    }
+
+    #[test]
+    fn standalone_symbols_fall_back_but_letters_and_punctuation_do_not() {
+        for text in [
+            "⌘",
+            "◆",
+            "⌕",
+            "★",
+            "●",
+            "✎",
+            "⌫",
+            "✓",
+            "◉",
+            "∅",
+            "▾",
+            "▸",
+            "€",
+            "⌘\u{fe0e}",
+        ] {
+            assert_eq!(
+                classify_canvas_fallback(text),
+                Some(CanvasFallback {
+                    class: CanvasFallbackClass::Symbol,
+                    emoji_presentation: false,
+                }),
+                "{text:?}"
+            );
+        }
+        for text in [
+            "—",
+            "…",
+            "’",
+            "Ω",
+            "ß",
+            "⌘\u{fe0f}",
+            "⌘⌘",
+            "◆\u{301}",
+            "🇯",
+            "㇀",
+        ] {
+            assert_ne!(
+                classify_canvas_fallback(text).map(|fallback| fallback.class),
+                Some(CanvasFallbackClass::Symbol),
+                "{text:?}"
+            );
         }
     }
 
@@ -271,7 +361,7 @@ mod tests {
                 assert_eq!(
                     classify_canvas_fallback(&text),
                     Some(CanvasFallback {
-                        is_emoji: true,
+                        class: CanvasFallbackClass::Emoji,
                         emoji_presentation: true,
                     }),
                     "{text:?}"
@@ -311,7 +401,7 @@ mod tests {
             assert_eq!(
                 classify_canvas_fallback(text),
                 Some(CanvasFallback {
-                    is_emoji: false,
+                    class: CanvasFallbackClass::Cjk,
                     emoji_presentation: false,
                 }),
                 "{text:?}"
@@ -360,7 +450,7 @@ mod tests {
             assert_eq!(
                 classify_canvas_fallback(text),
                 Some(CanvasFallback {
-                    is_emoji: true,
+                    class: CanvasFallbackClass::Emoji,
                     emoji_presentation,
                 }),
                 "{text:?}"

@@ -46,6 +46,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: `#[gpui::test]` and `#[gpui::property_test]` install `env_logger` before running the test, unless the process already has a logger, so a failing test's output includes what it logged. `RUST_LOG` sets the filter; without it only errors are logged. A test body that installs its own logger with a call that panics when one is already set, such as `env_logger::init()`, now panics: use `try_init()` or drop the call and set `RUST_LOG`. ([#340](https://github.com/zed-industries/gpui/pull/340))
 - gpui: Remove `guess_compositor` and `GraphicalEnvironment::guess_compositor` on Linux and FreeBSD. Use `App::compositor_name` for the compositor the platform connected to, or read the `GraphicalEnvironment` fields to see which display variables are set. ([#345](https://github.com/zed-industries/gpui/pull/345))
 - gpui: `WindowParams::bounds` is replaced by `window_bounds: WindowBounds`, so a platform backend knows when it creates a window whether it opens windowed, maximized or fullscreen. Backends now apply that state themselves; `Window::new` no longer calls `zoom` or `toggle_fullscreen` after `Platform::open_window`. A backend outside this repository should read the bounds with `window_bounds.get_bounds()` and call its own `zoom` or `toggle_fullscreen` when opening a maximized or fullscreen window. ([#350](https://github.com/zed-industries/gpui/pull/350))
+- gpui_platform_web: `CanvasFallback::is_emoji` is replaced by `CanvasFallback::class`, a `CanvasFallbackClass` of `Emoji`, `Symbol` or `Cjk`. Match on the class where code read `is_emoji`.
 - gpui: `#[gpui::test]` checks what the test function returns, as `#[test]` does. A test that returns `Err` used to pass and now fails, with `retries` and `on_failure` treating it like a panic. A test whose return type doesn't implement `std::process::Termination` no longer compiles: return `()` or a `Result` instead.
 
 ### Added
@@ -60,6 +61,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_platform_web: The default `CanvasFontFallback::Emoji` also draws a standalone symbol the loaded fonts lack, such as `⌘`, `◆`, `✓` or `∅`, with the browser's fonts, as it does for emoji. Such symbols used to render as missing glyphs unless an application bundled a font for each.
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
 - gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17.

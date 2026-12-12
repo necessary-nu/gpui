@@ -1,4 +1,4 @@
-use crate::canvas_fallback::classify_canvas_fallback;
+use crate::canvas_fallback::{CanvasFallbackClass, classify_canvas_fallback};
 use gpui::{FontId, FontRun, LineLayout, Pixels, Point, ShapedGlyph, ShapedGlyphs, ShapedRun};
 use smallvec::SmallVec;
 use std::ops::Range;
@@ -8,7 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(crate) struct Candidate {
     pub(crate) source: Range<usize>,
     pub(crate) font_id: FontId,
-    pub(crate) is_emoji: bool,
+    pub(crate) class: CanvasFallbackClass,
     pub(crate) color: bool,
     pub(crate) glyphs: Option<GlyphSpan>,
 }
@@ -53,7 +53,7 @@ pub(crate) fn collect_candidates(
         candidates.push(Candidate {
             source: start..end,
             font_id: run.font_id,
-            is_emoji: fallback.is_emoji,
+            class: fallback.class,
             color: fallback.emoji_presentation,
             glyphs: None,
         });
