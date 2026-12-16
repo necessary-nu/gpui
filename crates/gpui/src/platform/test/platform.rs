@@ -32,6 +32,8 @@ pub(crate) struct TestPlatform {
     pub(crate) active_window: RefCell<Option<TestWindow>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
+    keyboard_layout: RefCell<TestKeyboardLayout>,
+    keyboard_layout_change_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -86,9 +88,23 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn cursor_style(&self) -> CursorStyle {
         *self.active_cursor.lock()
+    }
+
+    /// Reports `layout` from now on and tells App the layout changed, as a
+    /// switch in the system's input menu does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulate_keyboard_layout_change(&self, layout: TestKeyboardLayout) {
+        *self.keyboard_layout.borrow_mut() = layout;
+        let callback = self.keyboard_layout_change_callback.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.keyboard_layout_change_callback
+                .borrow_mut()
+                .get_or_insert(callback);
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -209,6 +225,8 @@ impl TestPlatform {
             active_cursor: Default::default(),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
+            keyboard_layout: Default::default(),
+            keyboard_layout_change_callback: Default::default(),
             active_window: Default::default(),
             expect_restart: Default::default(),
             current_clipboard_item: Mutex::new(None),
@@ -443,14 +461,16 @@ impl Platform for TestPlatform {
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
-        Box::new(TestKeyboardLayout)
+        Box::new(self.keyboard_layout.borrow().clone())
     }
 
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
         Rc::new(DummyKeyboardMapper)
     }
 
-    fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
+    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
+        *self.keyboard_layout_change_callback.borrow_mut() = Some(callback);
+    }
 
     fn on_thermal_state_change(&self, _: Box<dyn FnMut()>) {}
 
@@ -785,14 +805,33 @@ impl Platform for TestPlatform {
     }
 }
 
-struct TestKeyboardLayout;
+/// A keyboard layout for the test platform to report. Tests switch to one
+/// with [`TestAppContext::simulate_keyboard_layout_change`](crate::TestAppContext::simulate_keyboard_layout_change).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestKeyboardLayout {
+    /// What [`PlatformKeyboardLayout::id`] returns, such as a macOS input
+    /// source ID like `com.apple.keylayout.Swedish`.
+    pub id: SharedString,
+    /// What [`PlatformKeyboardLayout::name`] returns.
+    pub name: SharedString,
+}
+
+/// The layout the test platform reports until a test switches it.
+impl Default for TestKeyboardLayout {
+    fn default() -> Self {
+        Self {
+            id: "zed.keyboard.example".into(),
+            name: "zed.keyboard.example".into(),
+        }
+    }
+}
 
 impl PlatformKeyboardLayout for TestKeyboardLayout {
     fn id(&self) -> &str {
-        "zed.keyboard.example"
+        &self.id
     }
 
     fn name(&self) -> &str {
-        "zed.keyboard.example"
+        &self.name
     }
 }

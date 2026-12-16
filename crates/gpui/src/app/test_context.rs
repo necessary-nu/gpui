@@ -1,11 +1,12 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
-    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    DrawPhase, Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global,
-    InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
-    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TestPlatform, TestWindow, TextSystem, VisualContext, Window, WindowBounds, WindowHandle,
+    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, CursorStyle,
+    Decorations, DisplayId, DrawPhase, Drawable, Element, Empty, EntityId, EventEmitter,
+    ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
+    PlatformTextSystem, Point, Render, Result, SharedString, Size, SystemNotification,
+    SystemNotificationResponse, Task, TestDispatcher, TestKeyboardLayout, TestPlatform, TestWindow,
+    TextSystem, VisualContext, Window, WindowBounds, WindowControlArea, WindowHandle,
     WindowOptions, WindowVisibility, app::GpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
@@ -528,6 +529,18 @@ impl TestAppContext {
     pub fn simulate_system_notification_response(&self, response: SystemNotificationResponse) {
         self.test_platform
             .simulate_system_notification_response(response);
+    }
+
+    /// Returns the cursor style a window last asked the platform to show.
+    /// The platform has one cursor, set by whichever window is hovered.
+    pub fn cursor_style(&self) -> CursorStyle {
+        self.test_platform.cursor_style()
+    }
+
+    /// Simulates the user switching keyboard layout: the platform reports
+    /// `layout` from now on, and `App::on_keyboard_layout_change` observers run.
+    pub fn simulate_keyboard_layout_change(&self, layout: TestKeyboardLayout) {
+        self.test_platform.simulate_keyboard_layout_change(layout);
     }
 
     /// Simulates the user resizing the window to the new size.
@@ -1109,6 +1122,22 @@ impl VisualTestContext {
         self.simulate_window_scale_factor_change(self.window, scale_factor)
     }
 
+    /// Simulates the mouse entering or leaving the window. On Windows, Linux
+    /// and FreeBSD a window sets the platform cursor only while hovered; on
+    /// other platforms activating the window is enough.
+    pub fn simulate_hover_status_change(&mut self, hovered: bool) {
+        self.test_window(self.window)
+            .simulate_hover_status_change(hovered);
+        self.background_executor.run_until_parked();
+    }
+
+    /// Returns the window control area under the mouse, as the platform asks
+    /// before it handles a mouse event over the window. Move the mouse first
+    /// with [`Self::simulate_mouse_move`].
+    pub fn hit_test_window_control(&self) -> Option<WindowControlArea> {
+        self.test_window(self.window).hit_test_window_control()
+    }
+
     /// Returns the bounds of the element with the given debug selector.
     ///
     /// Returns `None` in builds without `debug_assertions`, which don't record
@@ -1378,8 +1407,9 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        PathPromptOptions, SystemNotification, SystemNotificationAction,
-        SystemNotificationResponse, TestAppContext,
+        CursorStyle, Modifiers, PathPromptOptions, SystemNotification, SystemNotificationAction,
+        SystemNotificationResponse, TestAppContext, TestKeyboardLayout, Window, WindowControlArea,
+        div, point, prelude::*, px,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -1647,5 +1677,109 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+
+    struct CursorTestView;
+
+    impl Render for CursorTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .left(px(20.))
+                    .size(px(20.))
+                    .cursor_pointer(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_cursor_style_follows_the_mouse(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| CursorTestView);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_hover_status_change(true);
+        assert_eq!(cx.cursor_style(), CursorStyle::Arrow);
+
+        cx.simulate_mouse_move(point(px(30.), px(30.)), None, Modifiers::none());
+        assert_eq!(cx.cursor_style(), CursorStyle::PointingHand);
+
+        cx.simulate_mouse_move(point(px(60.), px(60.)), None, Modifiers::none());
+        assert_eq!(cx.cursor_style(), CursorStyle::Arrow);
+    }
+
+    struct WindowControlTestView;
+
+    impl Render for WindowControlTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(20.))
+                        .window_control_area(WindowControlArea::Close),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(20.))
+                        .w(px(80.))
+                        .h(px(20.))
+                        .window_control_area(WindowControlArea::Drag),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn test_hit_test_window_control_under_the_mouse(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| WindowControlTestView);
+
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(cx.hit_test_window_control(), Some(WindowControlArea::Close));
+
+        cx.simulate_mouse_move(point(px(50.), px(10.)), None, Modifiers::none());
+        assert_eq!(cx.hit_test_window_control(), Some(WindowControlArea::Drag));
+
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+        assert_eq!(cx.hit_test_window_control(), None);
+    }
+
+    #[gpui::test]
+    fn test_simulate_keyboard_layout_change(cx: &mut TestAppContext) {
+        cx.read(|cx| {
+            assert_eq!(cx.keyboard_layout().id(), "zed.keyboard.example");
+            assert_eq!(cx.keyboard_layout().name(), "zed.keyboard.example");
+        });
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            cx.on_keyboard_layout_change({
+                let observed = observed.clone();
+                move |cx| {
+                    let layout = cx.keyboard_layout();
+                    observed.borrow_mut().push(TestKeyboardLayout {
+                        id: layout.id().to_owned().into(),
+                        name: layout.name().to_owned().into(),
+                    });
+                }
+            })
+        });
+        let swedish = TestKeyboardLayout {
+            id: "com.apple.keylayout.Swedish".into(),
+            name: "Swedish".into(),
+        };
+
+        cx.simulate_keyboard_layout_change(swedish.clone());
+
+        assert_eq!(observed.borrow().as_slice(), &[swedish]);
+        cx.read(|cx| {
+            assert_eq!(cx.keyboard_layout().id(), "com.apple.keylayout.Swedish");
+            assert_eq!(cx.keyboard_layout().name(), "Swedish");
+        });
     }
 }

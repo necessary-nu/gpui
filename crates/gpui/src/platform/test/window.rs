@@ -407,6 +407,27 @@ impl TestWindow {
         self.0.lock().native_view_focused_callback = Some(callback);
     }
 
+    /// Asks the window which control area is under the mouse, as Windows does
+    /// with `WM_NCHITTEST` before it handles a mouse event over the window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hit_test_window_control(&self) -> Option<WindowControlArea> {
+        let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
+        let area = callback();
+        self.0.lock().hit_test_window_control_callback = Some(callback);
+        area
+    }
+
+    /// Tells the window the mouse entered or left it. Only Windows, Linux and
+    /// FreeBSD read this; elsewhere the active window counts as hovered.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_hover_status_change(&self, hovered: bool) {
+        let Some(mut callback) = self.0.lock().hover_status_change_callback.take() else {
+            return;
+        };
+        callback(hovered);
+        self.0.lock().hover_status_change_callback = Some(callback);
+    }
+
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.active_status_change_callback.take() else {
