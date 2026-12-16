@@ -144,6 +144,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
+            Some(&self.text),
             line_height,
             align,
             align_width,
@@ -398,6 +399,7 @@ impl LineLayout {
         paint_line(
             origin,
             self,
+            None,
             line_height,
             align,
             align_width,
@@ -474,6 +476,7 @@ impl WrappedLine {
         paint_line(
             origin,
             &self.layout.unwrapped_layout,
+            Some(&self.text),
             line_height,
             align,
             align_width,
@@ -519,9 +522,12 @@ impl WrappedLine {
     }
 }
 
+/// Paints a line's glyphs and decorations. With test support, a line given its `text` and not
+/// culled by the content mask is recorded for `VisualTestContext::painted_text`.
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: Option<&SharedString>,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -549,6 +555,23 @@ fn paint_line(
     ) {
         return Ok(());
     }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(text) = text {
+        window.next_frame.painted_text.push(crate::PaintedText {
+            text: text.clone(),
+            bounds: painted_line_bounds(
+                origin,
+                layout,
+                line_height,
+                &align,
+                align_width,
+                wrap_boundaries,
+            ),
+            content_mask,
+        });
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = text;
 
     window.paint_layer(|window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
@@ -853,6 +876,50 @@ fn is_outside_content_mask(
                 .height
             <= mask.top()
     })
+}
+
+/// The window area `paint_line` puts a line's rows in: each row one `line_height` tall, as wide
+/// as its glyphs advance, and placed where `aligned_origin_x` aligns it.
+#[cfg(any(test, feature = "test-support"))]
+fn painted_line_bounds(
+    origin: Point<Pixels>,
+    layout: &LineLayout,
+    line_height: Pixels,
+    align: &TextAlign,
+    align_width: Option<Pixels>,
+    wrap_boundaries: &[WrapBoundary],
+) -> Bounds<Pixels> {
+    let align_width = align_width.unwrap_or(layout.width);
+    let wrap_x = |boundary: &WrapBoundary| {
+        layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+            .position
+            .x
+    };
+    let (left, right) = std::iter::once(px(0.))
+        .chain(wrap_boundaries.iter().map(wrap_x))
+        .enumerate()
+        .map(|(row, row_start)| {
+            let next_wrap = wrap_boundaries.get(row);
+            let row_end = next_wrap.map_or(layout.width, wrap_x);
+            let left = aligned_origin_x(
+                origin,
+                align_width,
+                row_start,
+                align,
+                layout,
+                next_wrap.as_ref(),
+            );
+            (left, left + (row_end - row_start))
+        })
+        .fold(
+            (Pixels::MAX, Pixels::MIN),
+            |(left, right), (row_left, row_right)| (left.min(row_left), right.max(row_right)),
+        );
+    let rows = wrap_boundaries.len() + 1;
+    Bounds::from_corners(
+        point(left, origin.y),
+        point(right, origin.y + line_height * rows as f32),
+    )
 }
 
 /// Painting backgrounds walks every glyph and opens a layer, so callers skip it when there's
@@ -1356,6 +1423,7 @@ mod tests {
                 paint_line(
                     origin,
                     &wrapped.unwrapped_layout,
+                    Some(&wrapped.text),
                     line_height,
                     TextAlign::Left,
                     Some(px(16.)),
@@ -1797,6 +1865,7 @@ mod tests {
                 paint_line(
                     origin,
                     &layout,
+                    None,
                     px(20.),
                     TextAlign::Left,
                     None,
@@ -2146,6 +2215,31 @@ mod tests {
                 cursor.take_until(3);
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn test_painted_line_bounds_cover_every_aligned_row() {
+        // The wrap leaves rows 30px and 10px wide, aligned within 50px.
+        let line = make_shaped_line("abcd", &[(0, 0.), (1, 8.), (2, 16.), (3, 30.)], 40., &[]);
+        let wraps = [WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 3,
+        }];
+        let origin = point(px(100.), px(10.));
+        let wrapped = |align: TextAlign| {
+            painted_line_bounds(origin, &line.layout, px(20.), &align, Some(px(50.)), &wraps)
+        };
+        let corners = |left: f32, top: f32, right: f32, bottom: f32| {
+            Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+        };
+
+        assert_eq!(wrapped(TextAlign::Left), corners(100., 10., 130., 50.));
+        assert_eq!(wrapped(TextAlign::Center), corners(110., 10., 140., 50.));
+        assert_eq!(wrapped(TextAlign::Right), corners(120., 10., 150., 50.));
+        assert_eq!(
+            painted_line_bounds(origin, &line.layout, px(20.), &TextAlign::Right, None, &[]),
+            corners(100., 10., 140., 30.)
         );
     }
 }
