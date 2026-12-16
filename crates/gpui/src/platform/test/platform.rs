@@ -47,6 +47,8 @@ pub struct TestPlatform {
         RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
+    keyboard_layout: RefCell<TestKeyboardLayout>,
+    keyboard_layout_change_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Cell<CursorStyle>,
     cursor_visible: Cell<bool>,
     clipboards: RefCell<FxHashMap<ClipboardKind, ClipboardItem>>,
@@ -140,6 +142,8 @@ impl TestPlatform {
             cursor_visible: Cell::new(true),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
+            keyboard_layout: Default::default(),
+            keyboard_layout_change_callback: Default::default(),
             windows: Default::default(),
             active_window: Default::default(),
             menu_command_state: Default::default(),
@@ -294,10 +298,12 @@ impl Platform for TestPlatform {
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
-        Box::new(TestKeyboardLayout)
+        Box::new(self.keyboard_layout.borrow().clone())
     }
 
-    fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
+    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
+        *self.keyboard_layout_change_callback.borrow_mut() = Some(callback);
+    }
 
     fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
         ActivityGuard::noop()
@@ -633,14 +639,33 @@ impl Platform for TestPlatform {
     }
 }
 
-struct TestKeyboardLayout;
+/// A keyboard layout for the test platform to report. Tests switch to one
+/// with [`TestAppContext::simulate_keyboard_layout_change`](crate::TestAppContext::simulate_keyboard_layout_change).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestKeyboardLayout {
+    /// What [`PlatformKeyboardLayout::id`] returns, such as a macOS input
+    /// source ID like `com.apple.keylayout.Swedish`.
+    pub id: SharedString,
+    /// What [`PlatformKeyboardLayout::name`] returns.
+    pub name: SharedString,
+}
+
+/// The layout the test platform reports until a test switches it.
+impl Default for TestKeyboardLayout {
+    fn default() -> Self {
+        Self {
+            id: "gpui.keyboard.example".into(),
+            name: "gpui.keyboard.example".into(),
+        }
+    }
+}
 
 impl PlatformKeyboardLayout for TestKeyboardLayout {
     fn id(&self) -> &str {
-        "gpui.keyboard.example"
+        &self.id
     }
 
     fn name(&self) -> &str {
-        "gpui.keyboard.example"
+        &self.name
     }
 }

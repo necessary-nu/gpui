@@ -3,12 +3,11 @@
 use super::{TestWindow, TestWindowState};
 use crate::{
     Bounds, Decorations, DisplayId, FileDropEvent, Pixels, PlatformInput, Point,
-    RequestFrameOptions, WindowInsets, WindowVisibility, platform::test::TestDisplay,
+    RequestFrameOptions, WindowControlArea, WindowInsets, WindowVisibility,
+    platform::test::TestDisplay,
 };
 #[cfg(test)]
-use crate::{
-    KeyDownEvent, NativeViewId, TextInputConfiguration, TextInputStateChange, WindowControlArea,
-};
+use crate::{KeyDownEvent, NativeViewId, TextInputConfiguration, TextInputStateChange};
 use std::{path::PathBuf, rc::Rc};
 
 impl TestWindowState {
@@ -217,6 +216,22 @@ impl TestWindow {
                 |callback| callback(hovered),
             );
         }
+    }
+
+    /// Tells the window the mouse entered or left it. Only Windows, Linux and
+    /// FreeBSD read this; elsewhere the active window counts as hovered.
+    pub fn simulate_hover_status_change(&self, hovered: bool) {
+        self.set_hovered(hovered);
+    }
+
+    /// Asks the window which control area is under the mouse, as Windows does
+    /// with `WM_NCHITTEST` before it handles a mouse event over the window.
+    pub fn hit_test_window_control(&self) -> Option<WindowControlArea> {
+        let position = self.state.borrow().mouse_position;
+        self.with_callback(
+            |state| &mut state.hit_test_window_control_callback,
+            |callback| callback(position),
+        )?
     }
 
     /// Reports that the pointer entered at `position`, without the mouse move

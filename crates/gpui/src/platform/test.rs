@@ -2,6 +2,8 @@ mod display;
 mod platform;
 mod window;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use platform::TestKeyboardLayout;
 pub use platform::TestPlatform;
 #[cfg(any(test, feature = "test-support"))]
 pub use window::PaintedFrame;

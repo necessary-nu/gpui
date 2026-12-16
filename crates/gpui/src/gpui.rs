@@ -276,7 +276,7 @@ pub use platform::{GpuStats, GpuStatsUnsupported};
 #[expect(deprecated)]
 pub use platform::{OwnedMenu, OwnedMenuItem, OwnedOsMenu};
 #[cfg(any(test, feature = "test-support"))]
-pub use platform::{PaintedFrame, TestPlatform, TestWindow};
+pub use platform::{PaintedFrame, TestKeyboardLayout, TestPlatform, TestWindow};
 pub use platform_scheduler::ForegroundSession;
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,

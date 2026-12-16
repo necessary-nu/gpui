@@ -1,10 +1,8 @@
 //! Controls and inspection of the simulated platform for tests. Benchmarks don't compile this.
 
-use super::TestPlatform;
-#[cfg(test)]
-use crate::CursorStyle;
+use super::{TestKeyboardLayout, TestPlatform};
 use crate::{
-    DisplayId, PathPromptOptions, PlatformDisplay as _, PromptButton, SharedString,
+    CursorStyle, DisplayId, PathPromptOptions, PlatformDisplay as _, PromptButton, SharedString,
     SystemNotification, SystemNotificationResponse, WindowAppearance, platform::test::TestDisplay,
 };
 use anyhow::Result;
@@ -285,11 +283,21 @@ impl TestPlatform {
                 .get_or_insert(callback);
         }
     }
-}
 
-#[cfg(test)]
-impl TestPlatform {
     pub(crate) fn cursor_style(&self) -> CursorStyle {
         self.active_cursor.get()
+    }
+
+    /// Reports `layout` from now on and tells App the layout changed, as a
+    /// switch in the system's input menu does.
+    pub(crate) fn simulate_keyboard_layout_change(&self, layout: TestKeyboardLayout) {
+        *self.keyboard_layout.borrow_mut() = layout;
+        let callback = self.keyboard_layout_change_callback.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.keyboard_layout_change_callback
+                .borrow_mut()
+                .get_or_insert(callback);
+        }
     }
 }
