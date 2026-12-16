@@ -139,6 +139,7 @@ impl ShapedLine {
         paint_line(
             self.layout
                 .placement(origin, line_height, align, align_width),
+            Some(&self.text),
             &self.decoration_runs,
             window,
             &mut paint_underline,
@@ -399,6 +400,7 @@ impl LineLayout {
     ) -> Result<()> {
         paint_line(
             self.placement(origin, line_height, align, align_width),
+            None,
             decoration_runs,
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
@@ -474,6 +476,7 @@ impl WrappedLine {
     ) -> Result<()> {
         paint_line(
             self.placement(origin, line_height, align, bounds),
+            Some(&self.text),
             &self.decoration_runs,
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
@@ -529,8 +532,11 @@ impl DecorationCursor {
     }
 }
 
+/// Paints a line's glyphs and decorations. With test support, a line given its `text` and not
+/// culled by the content mask is recorded for `VisualTestContext::painted_text`.
 fn paint_line(
     line: PlacedLine<'_>,
+    text: Option<&SharedString>,
     decoration_runs: &[DecorationRun],
     window: &mut Window,
     paint_underline: &mut dyn FnMut(
@@ -542,6 +548,22 @@ fn paint_line(
     ),
 ) -> Result<()> {
     window.invalidator.debug_assert_paint();
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(text) = text {
+        let content_mask = window.content_mask();
+        let bounds = painted_line_bounds(line);
+        if bounds.intersects(&content_mask.bounds) {
+            window
+                .rendered_frame
+                .record_painted_text(crate::PaintedText {
+                    text: text.clone(),
+                    bounds,
+                    content_mask,
+                });
+        }
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = text;
     window.paint_layer(|window| {
         let layout = line.layout;
         let line_height = line.line_height;
@@ -700,6 +722,24 @@ fn paint_line(
 
         Ok(())
     })
+}
+
+/// The window area `paint_line` puts a line's rows in: each row one `line_height` tall, as wide
+/// as its glyphs advance, and placed where `PlacedLine::rows` aligns it.
+#[cfg(any(test, feature = "test-support"))]
+fn painted_line_bounds(line: PlacedLine<'_>) -> Bounds<Pixels> {
+    let mut left = Pixels::MAX;
+    let mut right = Pixels::MIN;
+    let mut rows = 0usize;
+    for placed in line.rows() {
+        left = left.min(placed.origin.x);
+        right = right.max(placed.origin.x + placed.row.width());
+        rows += 1;
+    }
+    Bounds::from_corners(
+        point(left, line.origin.y),
+        point(right, line.origin.y + line.line_height * rows as f32),
+    )
 }
 
 /// Painting backgrounds walks every glyph and opens a layer, so callers skip it when there's
@@ -1111,6 +1151,7 @@ mod tests {
                     wrapped
                         .placed(line_height, TextAlign::Left, px(16.))
                         .at(origin),
+                    Some(&wrapped.text),
                     &wrapped.decoration_runs,
                     window,
                     &mut |range, origin, width, style, window| {
@@ -1168,6 +1209,7 @@ mod tests {
             paint_line(
                 PlacedLine::new(&line.layout, &wraps, height, TextAlign::Left, line.width())
                     .at(origin),
+                Some(&line.text),
                 &line.decoration_runs,
                 window,
                 &mut |_, pos, _, _, _| observed.push(pos.y),
@@ -1570,6 +1612,7 @@ mod tests {
             paint_line(
                 line.layout
                     .placement(origin, px(20.), TextAlign::Left, None),
+                Some(&line.text),
                 &line.decoration_runs,
                 window,
                 &mut |range, pos, width, _, _| {
@@ -2259,6 +2302,7 @@ mod tests {
                     window.clear_painted_scene();
                     paint_line(
                         placed.at(point(px(4.), y)),
+                        None,
                         std::slice::from_ref(&plain),
                         window,
                         &mut |_, _, _, _, _| {},
@@ -2637,6 +2681,36 @@ mod tests {
                 cursor.take_until(3);
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn test_painted_line_bounds_cover_every_aligned_row() {
+        // The wrap leaves rows 30px and 10px wide, aligned within 50px.
+        let line = make_shaped_line("abcd", &[(0, 0.), (1, 8.), (2, 16.), (3, 30.)], 40., &[]);
+        let wraps = [WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 3,
+        }];
+        let origin = point(px(100.), px(10.));
+        let wrapped = |align: TextAlign| {
+            painted_line_bounds(
+                PlacedLine::new(&line.layout, &wraps, px(20.), align, px(50.)).at(origin),
+            )
+        };
+        let corners = |left: f32, top: f32, right: f32, bottom: f32| {
+            Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+        };
+
+        assert_eq!(wrapped(TextAlign::Left), corners(100., 10., 130., 50.));
+        assert_eq!(wrapped(TextAlign::Center), corners(110., 10., 140., 50.));
+        assert_eq!(wrapped(TextAlign::Right), corners(120., 10., 150., 50.));
+        assert_eq!(
+            painted_line_bounds(
+                line.layout
+                    .placement(origin, px(20.), TextAlign::Right, None)
+            ),
+            corners(100., 10., 140., 30.)
         );
     }
 }

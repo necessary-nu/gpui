@@ -2,8 +2,8 @@ use crate::{
     Action, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
     AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, CursorStyle, Element, Empty,
     EventEmitter, ForegroundExecutor, ForegroundSession, Global, GlobalContext, InputEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Observation, Pixels, Platform,
-    PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Result, Size, Task,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Observation, PaintedText, Pixels,
+    Platform, PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Result, Size, Task,
     TestKeyboardLayout, TextSystem, Window, WindowBounds, WindowContext, WindowControlArea,
     WindowHandle, WindowOptions, WindowVisibility,
     app::test_input,
@@ -773,6 +773,17 @@ impl VisualTestContext {
         self.update(|window, _| window.debug_bounds(selector))
     }
 
+    /// Returns the lines of text the window's last drawn frame painted, in paint
+    /// order, including those of cached views whose paint the frame reused.
+    ///
+    /// Lines are recorded before their glyphs are rasterized, so this works with
+    /// the no-op text system. A line that painting culls for lying outside its
+    /// content mask isn't recorded, and [`crate::LineLayout::paint`] records
+    /// nothing, as a bare layout holds no text.
+    pub fn painted_text(&mut self) -> Vec<PaintedText> {
+        self.update(|window, _| window.rendered_frame.painted_text.clone())
+    }
+
     /// Simulates a screen reader connecting to this window.
     #[track_caller]
     pub fn simulate_accessibility_activation(&self) {
@@ -872,8 +883,10 @@ impl WindowContext for VisualTestContext {
 mod tests {
     use crate::TestBackgroundExecutorExt as _;
     use crate::{
-        App, AppContext as _, EventEmitter, PathPromptOptions, SystemNotification,
-        SystemNotificationAction, SystemNotificationResponse, TestAppContext,
+        App, AppContext as _, Bounds, Context, CursorStyle, Entity, EventEmitter, IntoElement,
+        Modifiers, PaintedText, PathPromptOptions, Render, SystemNotification,
+        SystemNotificationAction, SystemNotificationResponse, TestAppContext, TestKeyboardLayout,
+        Window, WindowControlArea,
     };
     use futures::{FutureExt as _, StreamExt as _, stream::FusedStream as _};
     use std::cell::{Cell, RefCell};
@@ -1811,5 +1824,161 @@ mod tests {
             assert_eq!(cx.keyboard_layout().id(), "com.apple.keylayout.Swedish");
             assert_eq!(cx.keyboard_layout().name(), "Swedish");
         });
+    }
+
+    struct PlainTextTestView;
+
+    impl Render for PlainTextTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{div, prelude::*, px};
+
+            div().relative().size_full().child(
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .left(px(10.))
+                    .text_size(px(10.))
+                    .line_height(px(20.))
+                    .whitespace_nowrap()
+                    .child("Hello"),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_painted_text_records_lines_with_bounds(cx: &mut TestAppContext) {
+        use crate::{ContentMask, point, px, size};
+
+        let (_, mut cx) = cx.add_window_view(|_, _| PlainTextTestView);
+        let viewport = cx.update(|window, _| window.viewport_size());
+
+        // The no-op text system advances each of these characters 0.6em.
+        assert_eq!(
+            cx.painted_text(),
+            [PaintedText {
+                text: "Hello".into(),
+                bounds: Bounds::new(point(px(10.), px(20.)), size(px(30.), px(20.))),
+                content_mask: ContentMask {
+                    bounds: Bounds::new(point(px(0.), px(0.)), viewport),
+                },
+            }]
+        );
+    }
+
+    fn text_mask() -> crate::ContentMask<crate::Pixels> {
+        use crate::{point, px, size};
+
+        crate::ContentMask {
+            bounds: Bounds::new(point(px(10.), px(20.)), size(px(20.), px(20.))),
+        }
+    }
+
+    struct MaskedTextTestView;
+
+    impl Render for MaskedTextTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{TextAlign, canvas, point, prelude::*, px};
+
+            canvas(
+                |_, _, _| {},
+                |_, _, window, cx| {
+                    window.with_content_mask(Some(text_mask()), |window| {
+                        for (text, top) in [("Clipped", px(20.)), ("Below", px(60.))] {
+                            let line = window.text_system().shape_line(
+                                text.into(),
+                                px(10.),
+                                &[window.text_style().to_run(text.len())],
+                                None,
+                            );
+                            line.paint(
+                                point(px(10.), top),
+                                px(20.),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .unwrap();
+                        }
+                    });
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn test_painted_text_records_the_content_mask(cx: &mut TestAppContext) {
+        use crate::{point, px, size};
+
+        let (_, mut cx) = cx.add_window_view(|_, _| MaskedTextTestView);
+
+        // "Clipped" overflows the mask to the right and is recorded with it; "Below" lies
+        // under the mask, so it is culled before painting.
+        assert_eq!(
+            cx.painted_text(),
+            [PaintedText {
+                text: "Clipped".into(),
+                bounds: Bounds::new(point(px(10.), px(20.)), size(px(42.), px(20.))),
+                content_mask: text_mask(),
+            }]
+        );
+    }
+
+    struct CachedTextChild {
+        renders: usize,
+    }
+
+    impl Render for CachedTextChild {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{div, prelude::*};
+
+            self.renders += 1;
+            div().child("Cached")
+        }
+    }
+
+    struct CachedTextRoot {
+        label: crate::SharedString,
+        child: Entity<CachedTextChild>,
+    }
+
+    impl Render for CachedTextRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{StyleRefinement, div, prelude::*, px};
+
+            div().flex().flex_col().child(self.label.clone()).child(
+                self.child
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(100.))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_painted_text_survives_a_reused_paint(cx: &mut TestAppContext) {
+        let child = cx.new(|_| CachedTextChild { renders: 0 });
+        let (root, mut cx) = cx.add_window_view(|_, _| CachedTextRoot {
+            label: "Frame 1".into(),
+            child: child.clone(),
+        });
+        let before = cx.painted_text();
+        let texts = before.iter().map(|line| &line.text).collect::<Vec<_>>();
+        assert_eq!(texts, ["Frame 1", "Cached"]);
+        let renders = child.read_with(&cx, |child, _| child.renders);
+
+        // The label keeps its width, so the child's cache key holds and only the root
+        // renders again.
+        root.update(&mut cx, |root, cx| {
+            root.label = "Frame 2".into();
+            cx.notify();
+        });
+        cx.run_until_parked_with_frame();
+
+        assert_eq!(child.read_with(&cx, |child, _| child.renders), renders);
+        let after = cx.painted_text();
+        let texts = after.iter().map(|line| &line.text).collect::<Vec<_>>();
+        assert_eq!(texts, ["Frame 2", "Cached"]);
+        assert_eq!(after[1], before[1]);
     }
 }

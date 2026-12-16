@@ -194,6 +194,8 @@ pub(crate) struct FrameRecords {
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
+    #[cfg(any(test, feature = "test-support"))]
+    painted_text: SparseMap<Vec<super::PaintedText>>,
 }
 
 impl Default for FrameRecords {
@@ -226,6 +228,8 @@ impl Default for FrameRecords {
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
+            #[cfg(any(test, feature = "test-support"))]
+            painted_text: SparseMap::with_hasher(FxBuildHasher),
         }
     }
 }
@@ -512,6 +516,10 @@ impl FrameRecords {
         #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
         if !self.debug_bounds.is_empty() {
             self.debug_bounds.remove(id);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if !self.painted_text.is_empty() {
+            self.painted_text.remove(id);
         }
     }
 
@@ -819,6 +827,11 @@ impl FrameRecords {
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn push_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn push_painted_text(&mut self, text: super::PaintedText) {
+        Self::sparse_entry(&mut self.painted_text, self.current).push(text);
     }
 
     pub(crate) fn push_layer(&mut self) {
@@ -1323,6 +1336,16 @@ impl FrameRecords {
                 for (selector, bounds) in entries {
                     out.insert(selector.clone(), *bounds);
                 }
+            });
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn collect_painted_text(&self, out: &mut Vec<super::PaintedText>) {
+        out.clear();
+        if !self.painted_text.is_empty() {
+            self.walk_paint_sparse(self.root, &self.painted_text, &mut |entries| {
+                out.extend_from_slice(entries);
             });
         }
     }

@@ -797,6 +797,21 @@ enum ElementStateHandle {
     New((GlobalElementId, TypeId)),
 }
 
+/// A line of text a frame painted, as [`crate::VisualTestContext::painted_text`]
+/// reports it. A line that wraps is one entry covering all its rows.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedText {
+    /// The text of the line.
+    pub text: SharedString,
+    /// The window area the line's rows cover, each row one line height tall
+    /// and as wide as its glyphs advance, aligned as the line was painted.
+    pub bounds: Bounds<Pixels>,
+    /// The content mask the line was painted under. Only the part of
+    /// `bounds` inside it is visible.
+    pub content_mask: ContentMask<Pixels>,
+}
+
 pub(crate) struct Frame {
     focus: Option<FocusId>,
     window_active: bool,
@@ -811,6 +826,8 @@ pub(crate) struct Frame {
     painted_images: Vec<ImageTileKey>,
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) painted_text: Vec<PaintedText>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -956,6 +973,11 @@ impl Frame {
         self.records.push_debug_bounds(selector, bounds);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn record_painted_text(&mut self, text: PaintedText) {
+        self.records.push_painted_text(text);
+    }
+
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
             focus: None,
@@ -972,6 +994,9 @@ impl Frame {
 
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: FxHashMap::default(),
+
+            #[cfg(any(test, feature = "test-support"))]
+            painted_text: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -4004,6 +4029,10 @@ impl Window {
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
+        #[cfg(any(test, feature = "test-support"))]
+        self.rendered_frame
+            .records
+            .collect_painted_text(&mut self.rendered_frame.painted_text);
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
@@ -8372,6 +8401,10 @@ impl Window {
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
+        #[cfg(any(test, feature = "test-support"))]
+        self.rendered_frame
+            .records
+            .collect_painted_text(&mut self.rendered_frame.painted_text);
 
         self.rendered_frame.window_active = self.active.get();
         self.invalidator.set_phase(DrawPhase::Focus);

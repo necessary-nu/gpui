@@ -345,6 +345,8 @@ pub use view::ViewElement;
 pub use view::{AnyView, AnyWeakView, EmptyView, View};
 #[cfg(debug_assertions)]
 pub use window::DebugBelow;
+#[cfg(any(test, feature = "test-support"))]
+pub use window::PaintedText;
 pub use window::{
     A11ySubtreeBuilder, AnyWindowHandle, DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult,
     DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent, Focusable, Hitbox,
