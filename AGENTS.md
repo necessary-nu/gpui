@@ -105,6 +105,11 @@ read [Designing for Compiler-Assisted Change](docs/rust-design.md).
 - For benchmarks, use `bench-support`, not `test-support`. Read
   [gpui-bench](.agents/skills/gpui-bench/SKILL.md) alongside
   [gpui-bench-contributing](.agents/skills/gpui-bench-contributing/SKILL.md).
+- On macOS hosts without the Xcode Metal shader toolchain (`xcrun metal`), pass
+  `--features test-support,gpui_platform/runtime_shaders` (for example,
+  `cargo test -p gpui --features test-support,gpui_platform/runtime_shaders`) so
+  `gpui_renderer_metal` compiles shaders at runtime instead of invoking the
+  offline Metal compiler at build time.
 - Test the [browser gallery](docs/src/platforms/web.md#run-the-gallery)
   from its own workspace, not the root. For the gallery and
   `website/demos/counter`, update only the root `Cargo.lock`;
