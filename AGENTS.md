@@ -109,6 +109,11 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - `SCHEDULER_NONINTERACTIVE=1` suppresses the seed progress output of
   `gpui_scheduler::TestScheduler::many` in the `gpui_scheduler` crate's own
   tests. It does not affect `#[gpui::test]`.
+- On macOS hosts without the Xcode Metal shader toolchain (`xcrun metal`), pass
+  `--features test-support,gpui_platform/runtime_shaders` (for example,
+  `cargo test -p gpui --features test-support,gpui_platform/runtime_shaders`) so
+  `gpui_platform_macos` compiles shaders at runtime instead of invoking the
+  offline Metal compiler at build time.
 - The browser gallery in `crates/gpui_platform_web/examples/hello_web` has its own Cargo
   workspace and toolchain. Test it from that directory; root workspace tests
   do not build or run the gallery.
