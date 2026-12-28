@@ -1188,6 +1188,27 @@ impl WindowGlyphCache {
         text_system: &WindowTextSystem,
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        self.resolve_glyph_inner(params, origin, Some(mask), text_system, sprite_atlas)
+    }
+
+    fn resolve_glyph_unclipped(
+        &mut self,
+        params: RenderGlyphParams,
+        origin: Point<ScaledPixels>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        self.resolve_glyph_inner(params, origin, None, text_system, sprite_atlas)
+    }
+
+    fn resolve_glyph_inner(
+        &mut self,
+        params: RenderGlyphParams,
+        origin: Point<ScaledPixels>,
+        mask: Option<Bounds<ScaledPixels>>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
         let entry = match self.entries.get_mut(&params) {
             Some(entry) => entry,
             None => {
@@ -1204,7 +1225,9 @@ impl WindowGlyphCache {
         let origin = origin + raster_bounds.origin.map(Into::into);
         if let Some(tile) = entry.tile {
             let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
-            return Ok(bounds.intersects(&mask).then_some((bounds, tile)));
+            return Ok(mask
+                .is_none_or(|mask| bounds.intersects(&mask))
+                .then_some((bounds, tile)));
         }
 
         if raster_bounds.is_zero() {
@@ -1213,7 +1236,7 @@ impl WindowGlyphCache {
         let mut size = raster_bounds.size.map(ScaledPixels::from);
         size.width += ScaledPixels(f32::from(params.subpixel_variant.x != 0));
         size.height += ScaledPixels(f32::from(params.subpixel_variant.y != 0));
-        if !Bounds::new(origin, size).intersects(&mask) {
+        if mask.is_some_and(|mask| !Bounds::new(origin, size).intersects(&mask)) {
             return Ok(None);
         }
         let tile = sprite_atlas
@@ -5538,6 +5561,66 @@ impl Window {
         let mut state = self.glyph_paint_state();
         let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
         self.paint_glyph_with_state(&run, origin, glyph_id)
+    }
+
+    /// Paints a single glyph into the scene with an arbitrary 2D [`TransformationMatrix`]
+    /// (in scaled physical pixels). Uses grayscale rasterization so rotated glyphs do not
+    /// exhibit misaligned RGB subpixel fringes.
+    pub fn paint_glyph_transformed(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+        transformation: TransformationMatrix,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let state = self.glyph_paint_state();
+        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let tinted_color = color.opacity(self.element_opacity);
+        let scale_factor = self.scale_factor;
+        let glyph_origin = origin.scale(scale_factor);
+        let quantized_origin = Point::new(
+            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
+                / SUBPIXEL_VARIANTS_X as f32,
+            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
+                / SUBPIXEL_VARIANTS_Y as f32,
+        );
+        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.floor()));
+        let subpixel_variant = Point::new(
+            ((quantized_origin.x - integer_origin.x.0) * SUBPIXEL_VARIANTS_X as f32) as u8,
+            ((quantized_origin.y - integer_origin.y.0) * SUBPIXEL_VARIANTS_Y as f32) as u8,
+        );
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation,
+        };
+
+        if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph_unclipped(
+            params,
+            integer_origin,
+            &self.text_system,
+            self.sprite_atlas.as_ref(),
+        )? {
+            self.rendered_frame.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                bounds,
+                content_mask: state.content_mask,
+                color: tinted_color,
+                tile,
+                transformation,
+            });
+        }
+        Ok(())
     }
 
     /// Captures what painting glyphs needs from the window, so that painting a line computes

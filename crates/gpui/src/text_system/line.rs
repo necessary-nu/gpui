@@ -119,6 +119,54 @@ impl ShapedLine {
         )
     }
 
+    /// Paint the line of text rotated clockwise by `angle` radians around `origin`.
+    pub fn paint_rotated(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        angle: crate::Radians,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Result<()> {
+        let padding_top = (line_height - self.layout.ascent - self.layout.descent) / 2.0;
+        let baseline_offset = point(px(0.0), padding_top + self.layout.ascent);
+        let scale_factor = window.scale_factor();
+        let pivot = origin.scale(scale_factor);
+        let transformation = crate::TransformationMatrix::unit()
+            .translate(pivot)
+            .rotate(angle)
+            .translate(point(-pivot.x, -pivot.y));
+
+        let mut decoration_runs = self.decoration_runs.iter().peekable();
+        let mut run_end = 0usize;
+        let mut color = crate::black();
+
+        for run in &self.layout.runs {
+            for glyph in &run.glyphs {
+                while glyph.index >= run_end {
+                    if let Some(dec) = decoration_runs.next() {
+                        run_end += dec.len as usize;
+                        color = dec.color;
+                    } else {
+                        run_end = usize::MAX;
+                        break;
+                    }
+                }
+                let glyph_origin =
+                    origin + baseline_offset + point(glyph.position.x, glyph.position.y);
+                window.paint_glyph_transformed(
+                    glyph_origin,
+                    run.font_id,
+                    glyph.id,
+                    self.layout.font_size,
+                    color,
+                    transformation,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Paint the line with a handler for each underline.
     pub fn paint_with_underline_handler(
         &self,
