@@ -71,9 +71,10 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether a barrier primitive (native view or backdrop filter) was painted
+    /// in the layer, which then can't be drawn as one: what was painted before
+    /// and after it must stay ordered around it.
+    has_layer_barrier: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +97,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub textures: Vec<PaintTexture>,
+    pub backdrop_filters: Vec<PaintedBackdropFilter>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
@@ -119,6 +121,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.textures.clear();
+        self.backdrop_filters.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -161,6 +164,7 @@ impl Scene {
             + self.polychrome_sprites.len()
             + self.surfaces.len()
             + self.textures.len()
+            + self.backdrop_filters.len()
             + self.native_views.len()
     }
 
@@ -171,7 +175,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            has_layer_barrier: false,
         });
     }
 
@@ -191,8 +195,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer, layer_primitives);
+        if layer.has_layer_barrier {
+            self.insert_layer_around_barriers(layer, layer_primitives);
             return;
         }
         let order =
@@ -205,17 +209,21 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that a native view or backdrop filter was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
-    /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
+    /// are drawn by kind and not in the order they were painted. A native view
+    /// erases what is drawn before it, and a backdrop filter samples what is
+    /// drawn before it while staying beneath what is painted after it, so the
+    /// layer is inserted in parts around each barrier primitive.
+    fn insert_layer_around_barriers(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let primitive = &layer_primitives[index];
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if matches!(
+                primitive.kind(),
+                PrimitiveKind::NativeView | PrimitiveKind::BackdropFilter
+            ) {
                 self.insert_layer_part(&part);
                 part.clear();
                 self.insert_layer_part(&[primitive]);
@@ -273,7 +281,8 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_layer_barrier |=
+                matches!(kind, PrimitiveKind::NativeView | PrimitiveKind::BackdropFilter);
             let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive.into_owned());
             match layer.primitives.last_mut() {
@@ -322,6 +331,9 @@ impl Scene {
                 texture.order = order;
                 self.textures.push(texture);
             }
+            Primitive::BackdropFilter(filter) => self
+                .backdrop_filters
+                .push(PaintedBackdropFilter { order, ..*filter }),
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
                 ..*native_view
@@ -412,6 +424,7 @@ impl Scene {
         });
         self.surfaces.sort_by_key(|surface| surface.order);
         self.textures.sort_by_key(|texture| texture.order);
+        sort_in_place(&mut self.backdrop_filters, keys, |filter| (filter.order, 0));
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -474,6 +487,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             textures_start: 0,
             textures_iter: self.textures.iter().peekable(),
+            backdrop_filters_start: 0,
+            backdrop_filters_iter: self.backdrop_filters.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
@@ -531,6 +546,30 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
     ((quad_id + 1) as f32 * scale).min(1.0)
 }
 
+/// Maximum number of Dual-Kawase pyramid mip levels used for backdrop blur.
+pub const BACKDROP_BLUR_MAX_LEVELS: usize = 4;
+
+/// Computes `(pyramid_levels, sample_offset)` for a Dual-Kawase backdrop blur
+/// of `blur_radius` device pixels.
+///
+/// Returns `(0, 0.0)` when `blur_radius <= 0.0` (no blur passes needed).
+pub fn backdrop_blur_passes(blur_radius: f32) -> (usize, f32) {
+    if !blur_radius.is_finite() || blur_radius <= 0.0 {
+        return (0, 0.0);
+    }
+    let (levels, base_radius) = if blur_radius <= 4.0 {
+        (1, 2.5)
+    } else if blur_radius <= 12.0 {
+        (2, 7.0)
+    } else if blur_radius <= 28.0 {
+        (3, 16.0)
+    } else {
+        (BACKDROP_BLUR_MAX_LEVELS, 36.0)
+    };
+    let offset = (blur_radius / base_radius).clamp(0.5, 2.5);
+    (levels, offset)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
 #[cfg_attr(
     all(
@@ -550,6 +589,7 @@ enum PrimitiveKind {
     PolychromeSprite,
     Surface,
     Texture,
+    BackdropFilter,
     NativeView,
 }
 
@@ -565,6 +605,7 @@ impl PrimitiveKind {
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
+            Self::BackdropFilter => Self::Texture,
             kind @ (Self::Shadow
             | Self::Quad
             | Self::Path
@@ -637,7 +678,7 @@ impl OpenLayer {
             return;
         }
         let kind = primitive.kind();
-        if kind == PrimitiveKind::NativeView {
+        if matches!(kind, PrimitiveKind::NativeView | PrimitiveKind::BackdropFilter) {
             self.flat = false;
             return;
         }
@@ -680,6 +721,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     Texture(PaintTexture),
+    BackdropFilter(PaintedBackdropFilter),
     NativeView(PaintNativeView),
 }
 
@@ -696,6 +738,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::Texture(_) => PrimitiveKind::Texture,
+            Primitive::BackdropFilter(_) => PrimitiveKind::BackdropFilter,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -711,6 +754,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::Texture(texture) => &texture.bounds,
+            Primitive::BackdropFilter(filter) => &filter.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -726,6 +770,7 @@ impl Primitive {
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
             | Primitive::Texture(_)
+            | Primitive::BackdropFilter(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
     }
@@ -747,6 +792,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::Texture(texture) => &texture.content_mask,
+            Primitive::BackdropFilter(filter) => &filter.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -778,6 +824,8 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     textures_start: usize,
     textures_iter: Peekable<slice::Iter<'a, PaintTexture>>,
+    backdrop_filters_start: usize,
+    backdrop_filters_iter: Peekable<slice::Iter<'a, PaintedBackdropFilter>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -819,6 +867,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.textures_iter.peek().map(|texture| texture.order),
                 PrimitiveKind::Texture,
+            ),
+            (
+                self.backdrop_filters_iter.peek().map(|filter| filter.order),
+                PrimitiveKind::BackdropFilter,
             ),
             (
                 self.native_views_iter
@@ -985,6 +1037,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.textures_start = textures_end;
                 Some(PrimitiveBatch::Textures(textures_start..textures_end))
             }
+            PrimitiveKind::BackdropFilter => {
+                let filters_start = self.backdrop_filters_start;
+                let mut filters_end = filters_start + 1;
+                self.backdrop_filters_iter.next();
+                while self
+                    .backdrop_filters_iter
+                    .next_if(|filter| (filter.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    filters_end += 1;
+                }
+                self.backdrop_filters_start = filters_end;
+                Some(PrimitiveBatch::BackdropFilters(filters_start..filters_end))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -1034,6 +1100,7 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     Textures(Range<usize>),
+    BackdropFilters(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -1068,6 +1135,7 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::Textures(range) => format!("textures ({})", range.len()),
+            Self::BackdropFilters(range) => format!("backdrop filters ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1137,6 +1205,31 @@ pub struct Shadow {
 impl From<Shadow> for Primitive {
     fn from(shadow: Shadow) -> Self {
         Primitive::Shadow(shadow)
+    }
+}
+
+/// GPU-facing instance record for a backdrop filter (frosted blur / Liquid Glass).
+///
+/// Contains no implicit padding (72 bytes = 18 x 32-bit words, 8-byte aligned
+/// for WGSL storage buffers, Metal, and HLSL `StructuredBuffer`).
+#[derive(Debug, Copy, Clone)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct PaintedBackdropFilter {
+    pub order: DrawOrder,
+    pub blur_radius: ScaledPixels,
+    pub bounds: Bounds<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub saturation: f32,
+    pub refraction: f32,
+    pub specular_opacity: f32,
+    pub opacity: f32,
+}
+
+impl From<PaintedBackdropFilter> for Primitive {
+    fn from(filter: PaintedBackdropFilter) -> Self {
+        Primitive::BackdropFilter(filter)
     }
 }
 
@@ -1753,5 +1846,60 @@ mod tests {
         assert_eq!(nested.quads.len(), direct.quads.len());
         assert_eq!(nested.underlines.len(), direct.underlines.len());
         assert_eq!(nested.native_views.len(), direct.native_views.len());
+    }
+
+    fn backdrop_filter(x: f32) -> PaintedBackdropFilter {
+        PaintedBackdropFilter {
+            order: 0,
+            blur_radius: ScaledPixels(16.0),
+            bounds: square(x),
+            corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds: square(x) },
+            saturation: 1.15,
+            refraction: 0.0,
+            specular_opacity: 0.0,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn backdrop_filters_order_after_background_and_before_foreground() {
+        let mut scene = Scene::default();
+        // Background content
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(underline(0.));
+        // Glass panel: backdrop filter then foreground tint quad
+        scene.insert_primitive(backdrop_filter(0.));
+        scene.insert_primitive(quad(0.));
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["quads (1)", "underlines (1)", "backdrop filters (1)", "quads (1)"]
+        );
+
+        // Two non-overlapping sibling glass panels batch into one backdrop pass.
+        let mut siblings = Scene::default();
+        siblings.insert_primitive(quad(0.));
+        siblings.insert_primitive(quad(20.));
+        siblings.insert_primitive(backdrop_filter(0.));
+        siblings.insert_primitive(backdrop_filter(20.));
+        siblings.insert_primitive(quad(0.));
+        siblings.insert_primitive(quad(20.));
+        assert_eq!(
+            batch_labels(&mut siblings),
+            ["quads (2)", "backdrop filters (2)", "quads (2)"]
+        );
+
+        // A backdrop filter inside a layer splits the layer around it so
+        // primitives painted before it stay below and after it stay above.
+        let mut layered = Scene::default();
+        layered.push_layer();
+        layered.insert_primitive(quad(0.));
+        layered.insert_primitive(backdrop_filter(0.));
+        layered.insert_primitive(quad(0.));
+        layered.pop_layer();
+        assert_eq!(
+            batch_labels(&mut layered),
+            ["quads (1)", "backdrop filters (1)", "quads (1)"]
+        );
     }
 }

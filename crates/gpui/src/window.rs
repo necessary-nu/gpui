@@ -33,13 +33,15 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropFilter, Background,
+    BorderStyle, Bounds,
     BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
     DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
     FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
     InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintTexture, PaintedPath, Path, Pixels, PlatformAtlas,
+    MouseUpEvent, NativeViewId, PaintTexture, PaintedBackdropFilter, PaintedPath, Path, Pixels,
+    PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
     Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
     RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
@@ -5212,6 +5214,43 @@ impl Window {
                 pad: 0,
             });
         }
+    }
+
+    /// Paint a GPU backdrop filter (frosted blur / Liquid Glass) over the
+    /// already-rendered pixels within `bounds`, clipped to `corner_radii`.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop_filter(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        filter: BackdropFilter,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let opacity = self.element_opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        let bounds = self.cover_bounds(bounds);
+        if bounds.is_empty() {
+            return;
+        }
+        let content_mask = self.snapped_content_mask();
+        let blur_radius = ScaledPixels((filter.blur_radius.0 * scale_factor).max(0.0));
+        self.rendered_frame
+            .insert_primitive(PaintedBackdropFilter {
+                order: 0,
+                blur_radius,
+                bounds,
+                corner_radii: corner_radii.scale(scale_factor),
+                content_mask,
+                saturation: filter.saturation.max(0.0),
+                refraction: filter.refraction.max(0.0),
+                specular_opacity: filter.specular_opacity.clamp(0.0, 1.0),
+                opacity: opacity.clamp(0.0, 1.0),
+            });
     }
 
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should

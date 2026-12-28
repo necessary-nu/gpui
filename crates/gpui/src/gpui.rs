@@ -296,10 +296,11 @@ pub use profiler::{
 };
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::{
-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintNativeView, PaintSurface, PaintTexture, PaintedPath, PathPaint, PolychromeSprite,
-    Primitive, PrimitiveBatch, Quad, Scene, Shadow, SharedTexture, SpriteAnimationId,
-    SubpixelSprite, Underline, quad_depth, quad_depth_scale,
+    BACKDROP_BLUR_MAX_LEVELS, BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite,
+    NativeViewId, PaddedBool32, PaintNativeView, PaintSurface, PaintTexture, PaintedBackdropFilter,
+    PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
+    SharedTexture, SpriteAnimationId, SubpixelSprite, Underline, backdrop_blur_passes, quad_depth,
+    quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{
@@ -307,7 +308,8 @@ pub use spring::{
     SpringTarget, sampled_easing,
 };
 pub use style::{
-    AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
+    AlignContent, AlignItems, AlignSelf, BackdropFilter, BoxShadow, Display, Fill, FlexDirection,
+    FlexWrap,
     GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
     JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
     TextStyle, TextStyleRefinement, Visibility, WhiteSpace, combine_highlights,

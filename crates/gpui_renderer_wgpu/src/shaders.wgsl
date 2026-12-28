@@ -575,7 +575,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let quad = load_quad(instance_id);
 
     var out = QuadVarying();
-    if (is_opaque_rectangle(quad)) {
+    if (globals.depth_scale > 0.0 && is_opaque_rectangle(quad)) {
         out.position = CULLED_POSITION;
         return out;
     }
@@ -583,7 +583,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.position.z = quad_depth(instance_id);
+    out.position.z = select(0.5, quad_depth(instance_id), globals.depth_scale > 0.0);
 
     out.border_color = hsla_to_rgba(quad.border_color);
     let simple = !is_shaped(quad) && quad.background.tag == 0u;
@@ -1605,4 +1605,111 @@ fn vs_texture(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
 @fragment
 fn fs_texture(input: SurfaceVarying) -> @location(0) vec4<f32> {
     return textureSampleLevel(t_paint, s_paint, input.texture_position, 0.0);
+}
+
+// --- backdrop filters (frosted blur / Liquid Glass) --- //
+
+struct PaintedBackdropFilter {
+    order: u32,
+    blur_radius: f32,
+    bounds: Bounds,
+    corner_radii: Corners,
+    content_mask: Bounds,
+    saturation: f32,
+    refraction: f32,
+    specular_opacity: f32,
+    opacity: f32,
+}
+
+struct BackdropFilterVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) filter_id: u32,
+}
+
+@vertex
+fn vs_backdrop_filter(
+    @builtin(vertex_index) vertex_id: u32,
+    @builtin(instance_index) instance_id: u32,
+) -> BackdropFilterVarying {
+    let backdrop = load_backdrop_filter(instance_id);
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
+
+    var out = BackdropFilterVarying();
+    out.position = to_device_position_impl(clipped.position);
+    out.filter_id = instance_id;
+    return out;
+}
+
+@fragment
+fn fs_backdrop_filter(input: BackdropFilterVarying) -> @location(0) vec4<f32> {
+    let backdrop = load_backdrop_filter(input.filter_id);
+    let bounds_size = backdrop.bounds.size;
+    let half_size = bounds_size * 0.5;
+    let local_pos = input.position.xy - backdrop.bounds.origin;
+    let center_to_point = local_pos - half_size;
+
+    let corner_radius = pick_corner_radius(center_to_point, backdrop.corner_radii);
+    let corner_to_point = abs(center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+    let sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+    let alpha = saturate(0.5 - sdf) * backdrop.opacity;
+    if (alpha <= 0.0) {
+        discard;
+    }
+
+    let dist_from_edge = max(0.0, -sdf);
+    var grad: vec2<f32>;
+    if (corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+        grad = normalize(corner_center_to_point);
+    } else if (corner_center_to_point.x > corner_center_to_point.y) {
+        grad = vec2<f32>(1.0, 0.0);
+    } else {
+        grad = vec2<f32>(0.0, 1.0);
+    }
+    let normal = vec2<f32>(
+        select(grad.x, -grad.x, center_to_point.x < 0.0),
+        select(grad.y, -grad.y, center_to_point.y < 0.0),
+    );
+
+    let viewport_size = globals.viewport_size;
+    let max_px = max(viewport_size - vec2<f32>(0.5), vec2<f32>(0.5));
+    var rgb: vec3<f32>;
+    if (backdrop.refraction > 0.0) {
+        let bevel_width = clamp(min(half_size.x, half_size.y) * 0.35, 6.0, 28.0);
+        let edge_t = saturate(1.0 - dist_from_edge / bevel_width);
+        let lens_bend = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+        let refract_px = backdrop.refraction * bevel_width * 0.65 * lens_bend;
+        let dispersion_px = 0.6 * backdrop.refraction * lens_bend;
+        let base_px = input.position.xy - normal * refract_px;
+        let uv_r = clamp(base_px + normal * dispersion_px, vec2<f32>(0.5), max_px) / viewport_size;
+        let uv_g = clamp(base_px, vec2<f32>(0.5), max_px) / viewport_size;
+        let uv_b = clamp(base_px - normal * dispersion_px, vec2<f32>(0.5), max_px) / viewport_size;
+        rgb = vec3<f32>(
+            textureSampleLevel(t_sprite, s_sprite, uv_r, 0.0).r,
+            textureSampleLevel(t_sprite, s_sprite, uv_g, 0.0).g,
+            textureSampleLevel(t_sprite, s_sprite, uv_b, 0.0).b,
+        );
+    } else {
+        let uv = clamp(input.position.xy, vec2<f32>(0.5), max_px) / viewport_size;
+        rgb = textureSampleLevel(t_sprite, s_sprite, uv, 0.0).rgb;
+    }
+
+    if (backdrop.saturation != 1.0) {
+        let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        rgb = clamp(mix(vec3<f32>(luma), rgb, backdrop.saturation), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    if (backdrop.specular_opacity > 0.0) {
+        let rim = saturate(1.0 - abs(dist_from_edge - 0.75) / 1.25);
+        let light_dir = normalize(vec2<f32>(-0.65, -0.76));
+        let primary = pow(saturate(dot(normal, light_dir)), 1.5);
+        let secondary = pow(saturate(dot(normal, -light_dir)), 2.5) * 0.45;
+        let fresnel = 0.25 + 0.75 * max(primary, secondary);
+        let spec = rim * fresnel * backdrop.specular_opacity;
+        rgb = mix(rgb, vec3<f32>(1.0), spec);
+    }
+
+    return blend_color(vec4<f32>(rgb, alpha), 1.0);
 }

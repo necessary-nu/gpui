@@ -13,6 +13,12 @@ cbuffer BatchParams: register(b1) {
     uint3 batch_pad;
 };
 
+cbuffer BackdropBlurParams: register(b2) {
+    float2 backdrop_blur_texel_size;
+    float backdrop_blur_offset;
+    uint backdrop_blur_pad;
+};
+
 Texture2D<float4> t_sprite: register(t0);
 SamplerState s_sprite: register(s0);
 
@@ -516,7 +522,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (is_opaque_rectangle(quad)) {
+    if (depth_scale > 0.0 && is_opaque_rectangle(quad)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
@@ -530,7 +536,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
 
     QuadFragmentInput output;
     output.position = device_position;
-    output.position.z = quad_depth(quad_id);
+    output.position.z = depth_scale > 0.0 ? quad_depth(quad_id) : 0.5;
     output.border_color = border_color;
     bool simple = !is_shaped(quad) && quad.background.tag == 0u;
     output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
@@ -1424,4 +1430,153 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
+}
+
+/*
+**
+**              Backdrop filters (frosted blur / Liquid Glass)
+**
+*/
+
+struct FullscreenBlurInput {
+    float4 position: SV_Position;
+    float2 uv: TEXCOORD0;
+};
+
+FullscreenBlurInput backdrop_blur_downsample_vertex(uint vertex_id: SV_VertexID) {
+    float2 uv = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+    FullscreenBlurInput output;
+    output.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    output.uv = uv;
+    return output;
+}
+
+float4 backdrop_blur_downsample_fragment(FullscreenBlurInput input): SV_Target {
+    float2 hp = backdrop_blur_texel_size * backdrop_blur_offset;
+    float4 sum = t_sprite.SampleLevel(s_sprite, input.uv, 0.0) * 4.0;
+    sum += t_sprite.SampleLevel(s_sprite, input.uv - hp, 0.0);
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + hp, 0.0);
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(hp.x, -hp.y), 0.0);
+    sum += t_sprite.SampleLevel(s_sprite, input.uv - float2(hp.x, -hp.y), 0.0);
+    return sum / 8.0;
+}
+
+FullscreenBlurInput backdrop_blur_upsample_vertex(uint vertex_id: SV_VertexID) {
+    return backdrop_blur_downsample_vertex(vertex_id);
+}
+
+float4 backdrop_blur_upsample_fragment(FullscreenBlurInput input): SV_Target {
+    float2 hp = backdrop_blur_texel_size * backdrop_blur_offset;
+    float4 sum = t_sprite.SampleLevel(s_sprite, input.uv + float2(-hp.x * 2.0, 0.0), 0.0);
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(-hp.x, hp.y), 0.0) * 2.0;
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(0.0, hp.y * 2.0), 0.0);
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(hp.x, hp.y), 0.0) * 2.0;
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(hp.x * 2.0, 0.0), 0.0);
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(hp.x, -hp.y), 0.0) * 2.0;
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(0.0, -hp.y * 2.0), 0.0);
+    sum += t_sprite.SampleLevel(s_sprite, input.uv + float2(-hp.x, -hp.y), 0.0) * 2.0;
+    return sum / 12.0;
+}
+
+struct PaintedBackdropFilter {
+    uint order;
+    float blur_radius;
+    Bounds bounds;
+    Corners corner_radii;
+    Bounds content_mask;
+    float saturation;
+    float refraction;
+    float specular_opacity;
+    float opacity;
+};
+
+struct BackdropFilterFragmentInput {
+    nointerpolation uint filter_id: TEXCOORD0;
+    float4 position: SV_Position;
+};
+
+StructuredBuffer<PaintedBackdropFilter> backdrop_filters: register(t1);
+
+BackdropFilterFragmentInput backdrop_filter_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint filter_id = batch_start_index + instance_id;
+    PaintedBackdropFilter backdrop = backdrop_filters[filter_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    ClippedVertex vertex = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
+
+    BackdropFilterFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.filter_id = filter_id;
+    return output;
+}
+
+float4 backdrop_filter_fragment(BackdropFilterFragmentInput input): SV_Target {
+    PaintedBackdropFilter backdrop = backdrop_filters[input.filter_id];
+    float2 bounds_size = backdrop.bounds.size;
+    float2 half_size = bounds_size * 0.5;
+    float2 local_pos = input.position.xy - backdrop.bounds.origin;
+    float2 center_to_point = local_pos - half_size;
+
+    float corner_radius = pick_corner_radius(center_to_point, backdrop.corner_radii);
+    float2 corner_to_point = abs(center_to_point) - half_size;
+    float2 corner_center_to_point = corner_to_point + corner_radius;
+    float sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+    float alpha = saturate(0.5 - sdf) * backdrop.opacity;
+    if (alpha <= 0.0) {
+        discard;
+    }
+
+    float dist_from_edge = max(0.0, -sdf);
+    float2 grad;
+    if (corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+        grad = normalize(corner_center_to_point);
+    } else if (corner_center_to_point.x > corner_center_to_point.y) {
+        grad = float2(1.0, 0.0);
+    } else {
+        grad = float2(0.0, 1.0);
+    }
+    float2 normal = float2(
+        center_to_point.x < 0.0 ? -grad.x : grad.x,
+        center_to_point.y < 0.0 ? -grad.y : grad.y
+    );
+
+    float2 viewport_size = global_viewport_size;
+    float2 max_px = max(viewport_size - float2(0.5, 0.5), float2(0.5, 0.5));
+    float3 rgb;
+    if (backdrop.refraction > 0.0) {
+        float bevel_width = clamp(min(half_size.x, half_size.y) * 0.35, 6.0, 28.0);
+        float edge_t = saturate(1.0 - dist_from_edge / bevel_width);
+        float lens_bend = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+        float refract_px = backdrop.refraction * bevel_width * 0.65 * lens_bend;
+        float dispersion_px = 0.6 * backdrop.refraction * lens_bend;
+        float2 base_px = input.position.xy - normal * refract_px;
+        float2 uv_r = clamp(base_px + normal * dispersion_px, float2(0.5, 0.5), max_px) / viewport_size;
+        float2 uv_g = clamp(base_px, float2(0.5, 0.5), max_px) / viewport_size;
+        float2 uv_b = clamp(base_px - normal * dispersion_px, float2(0.5, 0.5), max_px) / viewport_size;
+        rgb = float3(
+            t_sprite.SampleLevel(s_sprite, uv_r, 0.0).r,
+            t_sprite.SampleLevel(s_sprite, uv_g, 0.0).g,
+            t_sprite.SampleLevel(s_sprite, uv_b, 0.0).b
+        );
+    } else {
+        float2 uv = clamp(input.position.xy, float2(0.5, 0.5), max_px) / viewport_size;
+        rgb = t_sprite.SampleLevel(s_sprite, uv, 0.0).rgb;
+    }
+
+    if (backdrop.saturation != 1.0) {
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = clamp(lerp(float3(luma, luma, luma), rgb, backdrop.saturation), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    }
+
+    if (backdrop.specular_opacity > 0.0) {
+        float rim = saturate(1.0 - abs(dist_from_edge - 0.75) / 1.25);
+        float2 light_dir = normalize(float2(-0.65, -0.76));
+        float primary = pow(saturate(dot(normal, light_dir)), 1.5);
+        float secondary = pow(saturate(dot(normal, -light_dir)), 2.5) * 0.45;
+        float fresnel = 0.25 + 0.75 * max(primary, secondary);
+        float spec = rim * fresnel * backdrop.specular_opacity;
+        rgb = lerp(rgb, float3(1.0, 1.0, 1.0), spec);
+    }
+
+    return float4(rgb, alpha);
 }

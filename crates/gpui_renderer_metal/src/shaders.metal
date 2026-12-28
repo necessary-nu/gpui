@@ -84,7 +84,7 @@ vertex QuadFragmentInput quad_vertex(
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  if (*depth_scale > 0.0 && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -95,7 +95,7 @@ vertex QuadFragmentInput quad_vertex(
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  device_position.z = quad_depth(quad_id, *depth_scale);
+  device_position.z = *depth_scale > 0.0 ? quad_depth(quad_id, *depth_scale) : 0.5;
   float4 border_color = hsla_to_rgba(quad.border_color);
   bool simple = !is_shaped(quad) && quad.background.tag == 0u;
   PreparedBackground background = prepare_background(quad.background);
@@ -1367,4 +1367,164 @@ bool has_border(Edges_ScaledPixels border_widths) {
 
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
+}
+
+// --- Backdrop blur & Liquid Glass ---
+
+struct FullscreenVertexOutput {
+  float4 position [[position]];
+  float2 uv;
+};
+
+vertex FullscreenVertexOutput backdrop_fullscreen_vertex(uint vertex_id [[vertex_id]]) {
+  // Single full-screen triangle covering NDC [-1, 1] x [-1, 1] with UV [0, 1]^2.
+  float2 uv = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+  FullscreenVertexOutput out;
+  out.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+  out.uv = uv;
+  return out;
+}
+
+fragment float4 backdrop_copy_fragment(
+    FullscreenVertexOutput input [[stage_in]],
+    texture2d<float> source_texture [[texture(0)]]) {
+  constexpr sampler linear_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  return source_texture.sample(linear_sampler, input.uv);
+}
+
+fragment float4 backdrop_blur_downsample_fragment(
+    FullscreenVertexOutput input [[stage_in]],
+    texture2d<float> source_texture [[texture(0)]],
+    constant BackdropBlurParams *params [[buffer(0)]]) {
+  constexpr sampler linear_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 hp = float2(params->texel_size_x, params->texel_size_y) * params->offset;
+  float4 sum = source_texture.sample(linear_sampler, input.uv) * 4.0;
+  sum += source_texture.sample(linear_sampler, input.uv - hp);
+  sum += source_texture.sample(linear_sampler, input.uv + hp);
+  sum += source_texture.sample(linear_sampler, input.uv + float2(hp.x, -hp.y));
+  sum += source_texture.sample(linear_sampler, input.uv - float2(hp.x, -hp.y));
+  return sum / 8.0;
+}
+
+fragment float4 backdrop_blur_upsample_fragment(
+    FullscreenVertexOutput input [[stage_in]],
+    texture2d<float> source_texture [[texture(0)]],
+    constant BackdropBlurParams *params [[buffer(0)]]) {
+  constexpr sampler linear_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 hp = float2(params->texel_size_x, params->texel_size_y) * params->offset;
+  float4 sum = source_texture.sample(linear_sampler, input.uv + float2(-hp.x * 2.0, 0.0));
+  sum += source_texture.sample(linear_sampler, input.uv + float2(-hp.x, hp.y)) * 2.0;
+  sum += source_texture.sample(linear_sampler, input.uv + float2(0.0, hp.y * 2.0));
+  sum += source_texture.sample(linear_sampler, input.uv + float2(hp.x, hp.y)) * 2.0;
+  sum += source_texture.sample(linear_sampler, input.uv + float2(hp.x * 2.0, 0.0));
+  sum += source_texture.sample(linear_sampler, input.uv + float2(hp.x, -hp.y)) * 2.0;
+  sum += source_texture.sample(linear_sampler, input.uv + float2(0.0, -hp.y * 2.0));
+  sum += source_texture.sample(linear_sampler, input.uv + float2(-hp.x, -hp.y)) * 2.0;
+  return sum / 12.0;
+}
+
+struct BackdropFilterFragmentInput {
+  uint filter_id [[flat]];
+  float4 position [[position]];
+  float2 viewport_size [[flat]];
+};
+
+vertex BackdropFilterFragmentInput backdrop_filter_vertex(
+    uint vertex_id [[vertex_id]], uint filter_id [[instance_id]],
+    constant PaintedBackdropFilter *filters
+    [[buffer(BackdropFilterInputIndex_Filters)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  PaintedBackdropFilter filter = filters[filter_id];
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  ClippedVertex clipped =
+      clip_to_mask(unit_vertex, filter.bounds, filter.content_mask.bounds);
+  float4 device_position =
+      to_device_position_impl(clipped.position, viewport_size);
+  return BackdropFilterFragmentInput{
+      filter_id,
+      device_position,
+      float2(float(viewport_size->width), float(viewport_size->height))};
+}
+
+fragment float4 backdrop_filter_fragment(
+    BackdropFilterFragmentInput input [[stage_in]],
+    constant PaintedBackdropFilter *filters
+    [[buffer(BackdropFilterInputIndex_Filters)]],
+    texture2d<float> backdrop_texture
+    [[texture(BackdropFilterInputIndex_BackdropTexture)]]) {
+  PaintedBackdropFilter filter = filters[input.filter_id];
+  float2 bounds_size = float2(filter.bounds.size.width, filter.bounds.size.height);
+  float2 half_size = bounds_size * 0.5;
+  float2 local_pos =
+      input.position.xy - float2(filter.bounds.origin.x, filter.bounds.origin.y);
+  float2 center_to_point = local_pos - half_size;
+
+  float corner_radius = pick_corner_radius(center_to_point, filter.corner_radii);
+  float2 corner_to_point = fabs(center_to_point) - half_size;
+  float2 corner_center_to_point = corner_to_point + corner_radius;
+  float sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+  float alpha = saturate(0.5 - sdf) * filter.opacity;
+  if (alpha <= 0.0) {
+    discard_fragment();
+  }
+
+  float dist_from_edge = max(0.0, -sdf);
+  float2 grad;
+  if (corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+    grad = normalize(corner_center_to_point);
+  } else if (corner_center_to_point.x > corner_center_to_point.y) {
+    grad = float2(1.0, 0.0);
+  } else {
+    grad = float2(0.0, 1.0);
+  }
+  float2 normal = float2(
+      center_to_point.x < 0.0 ? -grad.x : grad.x,
+      center_to_point.y < 0.0 ? -grad.y : grad.y);
+
+  constexpr sampler linear_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 max_px = max(input.viewport_size - float2(0.5), float2(0.5));
+  float3 rgb;
+  if (filter.refraction > 0.0) {
+    float bevel_width = clamp(min(half_size.x, half_size.y) * 0.35, 6.0, 28.0);
+    float edge_t = saturate(1.0 - dist_from_edge / bevel_width);
+    float lens_bend = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+    float refract_px = filter.refraction * bevel_width * 0.65 * lens_bend;
+    float dispersion_px = 0.6 * filter.refraction * lens_bend;
+    float2 base_px = input.position.xy - normal * refract_px;
+    float2 uv_r = clamp(base_px + normal * dispersion_px, float2(0.5), max_px) /
+                  input.viewport_size;
+    float2 uv_g = clamp(base_px, float2(0.5), max_px) / input.viewport_size;
+    float2 uv_b = clamp(base_px - normal * dispersion_px, float2(0.5), max_px) /
+                  input.viewport_size;
+    rgb = float3(
+        backdrop_texture.sample(linear_sampler, uv_r).r,
+        backdrop_texture.sample(linear_sampler, uv_g).g,
+        backdrop_texture.sample(linear_sampler, uv_b).b);
+  } else {
+    float2 uv = clamp(input.position.xy, float2(0.5), max_px) / input.viewport_size;
+    rgb = backdrop_texture.sample(linear_sampler, uv).rgb;
+  }
+
+  if (filter.saturation != 1.0) {
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = clamp(mix(float3(luma), rgb, filter.saturation), float3(0.0), float3(1.0));
+  }
+
+  if (filter.specular_opacity > 0.0) {
+    float rim = saturate(1.0 - fabs(dist_from_edge - 0.75) / 1.25);
+    float2 light_dir = normalize(float2(-0.65, -0.76));
+    float primary = pow(saturate(dot(normal, light_dir)), 1.5);
+    float secondary = pow(saturate(dot(normal, -light_dir)), 2.5) * 0.45;
+    float fresnel = 0.25 + 0.75 * max(primary, secondary);
+    float spec = rim * fresnel * filter.specular_opacity;
+    rgb = mix(rgb, float3(1.0), spec);
+  }
+
+  return float4(rgb, alpha);
 }

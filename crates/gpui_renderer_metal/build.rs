@@ -264,6 +264,9 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "PolychromeSprite".into(),
         "SurfaceInputIndex".into(),
         "SurfaceBounds".into(),
+        "BackdropFilterInputIndex".into(),
+        "BackdropBlurParams".into(),
+        "PaintedBackdropFilter".into(),
         "TransformationMatrix".into(),
     ]);
     config.no_includes = true;

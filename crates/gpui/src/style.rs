@@ -299,6 +299,9 @@ pub struct Style {
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
+    /// GPU backdrop filter (frosted blur / Liquid Glass) applied to rendered pixels behind this element
+    pub backdrop_filter: Option<BackdropFilter>,
+
     /// The text style of this element
     #[refineable]
     pub text: TextStyleRefinement,
@@ -402,6 +405,77 @@ impl BoxShadow {
     /// Marks the shadow as inset (drawn inside the element's bounds).
     pub fn inset(mut self) -> Self {
         self.inset = true;
+        self
+    }
+}
+
+/// Configuration for a GPU backdrop filter (frosted glass / Liquid Glass)
+/// applied to the already-rendered pixels behind an element's rounded bounds.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackdropFilter {
+    /// Blur radius in logical pixels.
+    pub blur_radius: Pixels,
+    /// Saturation multiplier applied to the blurred backdrop (`1.0` = neutral,
+    /// `> 1.0` = vibrancy boost, `0.0` = grayscale).
+    pub saturation: f32,
+    /// Edge lens refraction strength near the rounded border (`0.0` = flat
+    /// frosted blur, `> 0.0` = Liquid Glass lens refraction).
+    pub refraction: f32,
+    /// Opacity of the specular rim highlight around the rounded border (`0.0` = none).
+    pub specular_opacity: f32,
+}
+
+impl Default for BackdropFilter {
+    fn default() -> Self {
+        Self::blur(px(0.))
+    }
+}
+
+impl BackdropFilter {
+    /// Creates a frosted backdrop blur filter with a subtle vibrancy boost
+    /// (`saturation: 1.15`, `refraction: 0.0`, `specular_opacity: 0.0`).
+    pub fn blur(radius: Pixels) -> Self {
+        Self {
+            blur_radius: radius,
+            saturation: 1.15,
+            refraction: 0.0,
+            specular_opacity: 0.0,
+        }
+    }
+
+    /// Creates an Apple-style Liquid Glass backdrop filter with smooth backdrop
+    /// blur, subtle vibrancy boost (`1.25`), edge lens refraction (`0.35`), and
+    /// a thin specular rim highlight (`0.35`).
+    pub fn liquid_glass(radius: Pixels) -> Self {
+        Self {
+            blur_radius: radius,
+            saturation: 1.25,
+            refraction: 0.35,
+            specular_opacity: 0.35,
+        }
+    }
+
+    /// Sets the blur radius in logical pixels.
+    pub fn blur_radius(mut self, blur_radius: Pixels) -> Self {
+        self.blur_radius = blur_radius;
+        self
+    }
+
+    /// Sets the backdrop saturation multiplier (`1.0` = neutral).
+    pub fn saturation(mut self, saturation: f32) -> Self {
+        self.saturation = saturation;
+        self
+    }
+
+    /// Sets the Liquid Glass edge lens refraction strength (`0.0` = none).
+    pub fn refraction(mut self, refraction: f32) -> Self {
+        self.refraction = refraction;
+        self
+    }
+
+    /// Sets the specular rim highlight opacity (`0.0` = none).
+    pub fn specular_opacity(mut self, specular_opacity: f32) -> Self {
+        self.specular_opacity = specular_opacity;
         self
     }
 }
@@ -744,6 +818,7 @@ impl Default for Style {
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
+            backdrop_filter: None,
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
@@ -1678,5 +1753,30 @@ mod tests {
             ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
         assert_eq!(result.size, size(px(100.), px(50.)));
         assert_eq!(result.origin, point(px(0.), px(25.)));
+    }
+
+    #[test]
+    fn test_backdrop_filter_style_refinement() {
+        let mut style = Style::default();
+        assert_eq!(style.backdrop_filter, None);
+
+        let blur_refinement = StyleRefinement::default().backdrop_blur(px(12.0));
+        style.refine(&blur_refinement);
+        assert_eq!(style.backdrop_filter, Some(BackdropFilter::blur(px(12.0))));
+
+        let glass_refinement = StyleRefinement::default().liquid_glass(px(18.0));
+        assert_ne!(blur_refinement, glass_refinement);
+        style.refine(&glass_refinement);
+        assert_eq!(
+            style.backdrop_filter,
+            Some(BackdropFilter::liquid_glass(px(18.0)))
+        );
+
+        let custom = BackdropFilter::blur(px(24.0))
+            .saturation(1.3)
+            .refraction(0.5)
+            .specular_opacity(0.45);
+        style.refine(&StyleRefinement::default().backdrop_filter(custom));
+        assert_eq!(style.backdrop_filter, Some(custom));
     }
 }

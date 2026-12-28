@@ -1,9 +1,9 @@
 use crate::{
-    AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
-    Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    AbsoluteLength, AlignContent, AlignItems, AlignSelf, BackdropFilter, BorderStyle, CursorStyle,
+    DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
+    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length,
+    Pixels, SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -908,6 +908,25 @@ pub trait Styled: Sized {
     fn row_span_full(mut self) -> Self {
         let grid_location = self.style().grid_location_mut();
         grid_location.row = GridPlacement::Line(1)..GridPlacement::Line(-1);
+        self
+    }
+
+    /// Applies a frosted GPU backdrop blur to the pixels rendered behind this element.
+    fn backdrop_blur(mut self, radius: impl Into<Pixels>) -> Self {
+        self.style().backdrop_filter = Some(BackdropFilter::blur(radius.into()));
+        self
+    }
+
+    /// Applies an Apple-style Liquid Glass effect (backdrop blur, vibrancy boost,
+    /// subtle edge lens refraction, and specular highlight rim) behind this element.
+    fn liquid_glass(mut self, radius: impl Into<Pixels>) -> Self {
+        self.style().backdrop_filter = Some(BackdropFilter::liquid_glass(radius.into()));
+        self
+    }
+
+    /// Sets a custom GPU [`BackdropFilter`] behind this element.
+    fn backdrop_filter(mut self, filter: BackdropFilter) -> Self {
+        self.style().backdrop_filter = Some(filter);
         self
     }
 

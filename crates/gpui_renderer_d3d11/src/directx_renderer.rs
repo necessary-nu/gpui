@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, BACKDROP_BLUR_MAX_LEVELS, DevicePixels, GpuSpecs, MonochromeSprite,
+    PaintSurface, PaintedBackdropFilter, PaintedPath, PathCurve, PathPaint, PathTile,
+    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, Size, SubpixelSprite,
+    Underline, WindowBackgroundAppearance, backdrop_blur_passes, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -25,7 +26,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
@@ -104,6 +108,7 @@ pub struct D3D11Renderer {
     target: RenderTargetKind,
     atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
+    backdrop_scratch: Option<DirectXBackdropScratch>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
@@ -161,13 +166,40 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    backdrop_filters: PipelineState<PaintedBackdropFilter>,
+    backdrop_blur: BackdropBlurPipelines,
 }
 
 struct DirectXGlobalElements {
     rasterizer: ID3D11RasterizerState,
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
+    backdrop_blur_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
+}
+
+struct DirectXBackdropTexture {
+    texture: ID3D11Texture2D,
+    rtv: Option<ID3D11RenderTargetView>,
+    srv: Option<ID3D11ShaderResourceView>,
+    width: u32,
+    height: u32,
+}
+
+struct DirectXBackdropScratch {
+    width: u32,
+    height: u32,
+    source: DirectXBackdropTexture,
+    levels: [DirectXBackdropTexture; BACKDROP_BLUR_MAX_LEVELS],
+}
+
+struct BackdropBlurPipelines {
+    downsample_vertex: ID3D11VertexShader,
+    downsample_fragment: ID3D11PixelShader,
+    upsample_vertex: ID3D11VertexShader,
+    upsample_fragment: ID3D11PixelShader,
+    blend_state: ID3D11BlendState,
+    depth_stencil_state: ID3D11DepthStencilState,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -296,6 +328,7 @@ impl D3D11Renderer {
             atlas,
             devices: Some(devices),
             resources: Some(resources),
+            backdrop_scratch: None,
             globals,
             pipelines,
             direct_composition,
@@ -441,6 +474,7 @@ impl D3D11Renderer {
                 .log_err();
         }
 
+        self.backdrop_scratch.take();
         self.resources.take();
         self.direct_composition.take();
         self.devices.take();
@@ -503,7 +537,12 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
-        let depth_scale = quad_depth_scale(scene.quads.len());
+        let has_backdrop_filters = !scene.backdrop_filters.is_empty();
+        let depth_scale = if has_backdrop_filters {
+            0.0
+        } else {
+            quad_depth_scale(scene.quads.len())
+        };
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
@@ -513,7 +552,7 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if !has_backdrop_filters && !scene.quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
@@ -534,6 +573,8 @@ impl D3D11Renderer {
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             if matches!(&batch, PrimitiveBatch::Quads(_)) {
                 self.set_viewport_depth_range(0.0, 1.0)?;
+            } else if has_backdrop_filters {
+                self.set_viewport_depth_range(0.5, 0.5)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
                 self.set_viewport_depth_range(depth, depth)?;
@@ -573,6 +614,9 @@ impl D3D11Renderer {
                         );
                     }
                     Ok(())
+                }
+                PrimitiveBatch::BackdropFilters(range) => {
+                    self.draw_backdrop_filters(&scene.backdrop_filters[range.clone()], range.start)
                 }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
@@ -850,7 +894,175 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.backdrop_filters.is_empty() {
+            self.pipelines.backdrop_filters.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &scene.backdrop_filters,
+            )?;
+        }
+
         Ok(())
+    }
+
+    fn ensure_backdrop_scratch(&mut self) -> Result<()> {
+        let width = self.width.max(1);
+        let height = self.height.max(1);
+        if let Some(scratch) = &self.backdrop_scratch
+            && scratch.width == width
+            && scratch.height == height
+        {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let source = create_backdrop_texture(&devices.device, width, height)?;
+        let mut lw = width;
+        let mut lh = height;
+        let mut levels_vec = Vec::with_capacity(BACKDROP_BLUR_MAX_LEVELS);
+        for _ in 0..BACKDROP_BLUR_MAX_LEVELS {
+            lw = lw.div_ceil(2).max(1);
+            lh = lh.div_ceil(2).max(1);
+            levels_vec.push(create_backdrop_texture(&devices.device, lw, lh)?);
+        }
+        let levels: [DirectXBackdropTexture; BACKDROP_BLUR_MAX_LEVELS] = levels_vec
+            .try_into()
+            .ok()
+            .context("building D3D11 backdrop blur pyramid")?;
+        self.backdrop_scratch = Some(DirectXBackdropScratch {
+            width,
+            height,
+            source,
+            levels,
+        });
+        Ok(())
+    }
+
+    fn draw_backdrop_filters(
+        &mut self,
+        filters: &[PaintedBackdropFilter],
+        start: usize,
+    ) -> Result<()> {
+        if filters.is_empty() {
+            return Ok(());
+        }
+        self.ensure_backdrop_scratch()?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let scratch = self
+            .backdrop_scratch
+            .as_ref()
+            .context("backdrop scratch missing")?;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
+        let blur_params_buffer = self
+            .globals
+            .backdrop_blur_params_buffer
+            .as_ref()
+            .context("backdrop blur params buffer missing")?;
+
+        let ctx = &devices.device_context;
+        let unbound_srv = [None];
+        unsafe {
+            ctx.OMSetRenderTargets(None, None);
+            ctx.CopyResource(&scratch.source.texture, render_target);
+        }
+
+        let max_blur_radius = filters
+            .iter()
+            .map(|filter| filter.blur_radius.0)
+            .fold(0.0f32, f32::max);
+        let (levels, offset) = backdrop_blur_passes(max_blur_radius);
+
+        if levels > 0 {
+            let run_blur_pass = |is_upsample: bool,
+                                 src: &DirectXBackdropTexture,
+                                 dst: &DirectXBackdropTexture|
+             -> Result<()> {
+                update_buffer(
+                    ctx,
+                    blur_params_buffer,
+                    &[BackdropBlurParams {
+                        texel_size: [1.0 / src.width.max(1) as f32, 1.0 / src.height.max(1) as f32],
+                        offset,
+                        pad: 0,
+                    }],
+                )?;
+                let viewport = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: dst.width as f32,
+                    Height: dst.height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                unsafe {
+                    ctx.PSSetShaderResources(0, Some(&unbound_srv));
+                    ctx.OMSetRenderTargets(Some(slice::from_ref(&dst.rtv)), None);
+                    ctx.RSSetViewports(Some(slice::from_ref(&viewport)));
+                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    if is_upsample {
+                        ctx.VSSetShader(&self.pipelines.backdrop_blur.upsample_vertex, None);
+                        ctx.PSSetShader(&self.pipelines.backdrop_blur.upsample_fragment, None);
+                    } else {
+                        ctx.VSSetShader(&self.pipelines.backdrop_blur.downsample_vertex, None);
+                        ctx.PSSetShader(&self.pipelines.backdrop_blur.downsample_fragment, None);
+                    }
+                    ctx.OMSetBlendState(&self.pipelines.backdrop_blur.blend_state, None, 0xFFFFFFFF);
+                    ctx.OMSetDepthStencilState(
+                        &self.pipelines.backdrop_blur.depth_stencil_state,
+                        0,
+                    );
+                    ctx.PSSetConstantBuffers(
+                        2,
+                        Some(slice::from_ref(&self.globals.backdrop_blur_params_buffer)),
+                    );
+                    ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+                    ctx.PSSetShaderResources(0, Some(slice::from_ref(&src.srv)));
+                    ctx.Draw(3, 0);
+                    ctx.PSSetShaderResources(0, Some(&unbound_srv));
+                }
+                Ok(())
+            };
+
+            // Downsample: source -> levels[0] -> ... -> levels[levels - 1]
+            run_blur_pass(false, &scratch.source, &scratch.levels[0])?;
+            for level in 1..levels {
+                run_blur_pass(false, &scratch.levels[level - 1], &scratch.levels[level])?;
+            }
+            // Upsample: levels[levels - 1] -> ... -> levels[0] -> source
+            for level in (1..levels).rev() {
+                run_blur_pass(true, &scratch.levels[level], &scratch.levels[level - 1])?;
+            }
+            run_blur_pass(true, &scratch.levels[0], &scratch.source)?;
+        }
+
+        // Restore main render target and viewport before compositing backdrop filters.
+        let viewport = D3D11_VIEWPORT {
+            MinDepth: 0.5,
+            MaxDepth: 0.5,
+            ..resources.viewport
+        };
+        unsafe {
+            ctx.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            ctx.RSSetViewports(Some(slice::from_ref(&viewport)));
+        }
+
+        self.pipelines.backdrop_filters.draw_range_with_texture(
+            ctx,
+            slice::from_ref(&scratch.source.srv),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            slice::from_ref(&self.globals.sampler),
+            start as u32,
+            filters.len() as u32,
+        )
     }
 
     fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
@@ -1168,6 +1380,14 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let backdrop_filters = PipelineState::new(
+            device,
+            "backdrop_filter_pipeline",
+            ShaderModule::BackdropFilter,
+            16,
+            create_blend_state(device)?,
+        )?;
+        let backdrop_blur = BackdropBlurPipelines::new(device)?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1181,6 +1401,8 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            backdrop_filters,
+            backdrop_blur,
         })
     }
 }
@@ -1212,6 +1434,7 @@ impl DirectXGlobalElements {
     fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
+        let backdrop_blur_params_buffer = create_constant_buffer::<BackdropBlurParams>(device)?;
 
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
@@ -1235,6 +1458,7 @@ impl DirectXGlobalElements {
             rasterizer: create_rasterizer_state(device)?,
             global_params_buffer,
             batch_params_buffer,
+            backdrop_blur_params_buffer,
             sampler,
         })
     }
@@ -1257,6 +1481,81 @@ struct GlobalParams {
 struct BatchParams {
     start_index: u32,
     _padding: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct BackdropBlurParams {
+    texel_size: [f32; 2],
+    offset: f32,
+    pad: u32,
+}
+
+impl BackdropBlurPipelines {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let downsample_vertex = create_vertex_shader(
+            device,
+            shader_bytes(ShaderModule::BackdropBlurDownsample, ShaderStage::Vertex)?,
+        )?;
+        let downsample_fragment = create_fragment_shader(
+            device,
+            shader_bytes(ShaderModule::BackdropBlurDownsample, ShaderStage::Fragment)?,
+        )?;
+        let upsample_vertex = create_vertex_shader(
+            device,
+            shader_bytes(ShaderModule::BackdropBlurUpsample, ShaderStage::Vertex)?,
+        )?;
+        let upsample_fragment = create_fragment_shader(
+            device,
+            shader_bytes(ShaderModule::BackdropBlurUpsample, ShaderStage::Fragment)?,
+        )?;
+        let blend_state = create_opaque_blend_state(device)?;
+        let depth_stencil_state = create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?;
+        Ok(Self {
+            downsample_vertex,
+            downsample_fragment,
+            upsample_vertex,
+            upsample_fragment,
+            blend_state,
+            depth_stencil_state,
+        })
+    }
+}
+
+fn create_backdrop_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<DirectXBackdropTexture> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    let texture = texture.context("creating D3D11 backdrop texture")?;
+    let mut rtv: Option<ID3D11RenderTargetView> = None;
+    unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv))? };
+    let mut srv: Option<ID3D11ShaderResourceView> = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv))? };
+    Ok(DirectXBackdropTexture {
+        texture,
+        rtv,
+        srv,
+        width: width.max(1),
+        height: height.max(1),
+    })
 }
 
 struct StructuredBuffer<T> {
@@ -1945,6 +2244,9 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BackdropFilter,
+        BackdropBlurDownsample,
+        BackdropBlurUpsample,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1988,6 +2290,24 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::BackdropFilter, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_filter_vs")
+            }
+            (ShaderModule::BackdropFilter, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_filter_ps")
+            }
+            (ShaderModule::BackdropBlurDownsample, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_downsample_vs")
+            }
+            (ShaderModule::BackdropBlurDownsample, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_downsample_ps")
+            }
+            (ShaderModule::BackdropBlurUpsample, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_upsample_vs")
+            }
+            (ShaderModule::BackdropBlurUpsample, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_upsample_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
