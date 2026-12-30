@@ -9,16 +9,20 @@
 //! The window is backed by a UIWindow containing a UIViewController
 //! whose view hosts a CAMetalLayer.
 
+use super::accessibility::IosA11yBridge;
+use super::document_picker;
 use super::events::*;
+use super::native_views::NativeViews;
 use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowInsets, WindowParams, WindowVisibility, px, size,
+    DispatchEventResult, DisplayId, Edges, GpuSpecs, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, NativeViewId, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams,
+    WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -38,7 +42,8 @@ use objc2_ui_kit::{
 };
 use objc2_ui_kit::{
     UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
+    UIGestureRecognizerDelegate, UIHoverGestureRecognizer, UIPanGestureRecognizer,
+    UIPinchGestureRecognizer, UIPress, UIPressesEvent, UIRectCorner, UIRectEdge, UIScreen,
     UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
     UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
     UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
@@ -48,7 +53,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, UiKitDisplayHandle, U
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     rc::{Rc, Weak},
 };
 
@@ -61,9 +66,9 @@ struct KeyboardDismissTouch {
 }
 
 /// Global storage for the current status bar style.
-/// 0 = default (dark content), 1 = light content.
+/// -1 = automatic (matches system appearance), 0 = dark content, 1 = light content.
 /// Accessed from the main thread only.
-static STATUS_BAR_STYLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static STATUS_BAR_STYLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 #[derive(Default)]
 pub(super) struct WindowReference(pub(super) RefCell<Weak<IosWindowState>>);
@@ -87,11 +92,18 @@ define_class!(
     impl ViewController {
         #[unsafe(method(preferredStatusBarStyle))]
         fn preferred_status_bar_style(&self) -> UIStatusBarStyle {
-            let style = STATUS_BAR_STYLE.load(std::sync::atomic::Ordering::Relaxed);
-            if style == 1 {
-                UIStatusBarStyle::LightContent
-            } else {
-                UIStatusBarStyle::DarkContent
+            match STATUS_BAR_STYLE.load(std::sync::atomic::Ordering::Relaxed) {
+                1 => UIStatusBarStyle::LightContent,
+                0 => UIStatusBarStyle::DarkContent,
+                _ => {
+                    // Automatic: follow the window's light/dark interface style.
+                    // SAFETY: `preferredStatusBarStyle` is called by UIKit on the main thread
+                    // on a live `UIViewController`, so `traitCollection` is valid to query.
+                    match unsafe { self.traitCollection().userInterfaceStyle() } {
+                        UIUserInterfaceStyle::Dark => UIStatusBarStyle::LightContent,
+                        _ => UIStatusBarStyle::DarkContent,
+                    }
+                }
             }
         }
 
@@ -127,6 +139,16 @@ pub fn set_status_bar_style(style: crate::StatusBarContentStyle) {
 
     // This public free function predates explicit platform ownership.
     // Keep its single-application behavior without making runtime events global.
+    if let Some(platform) = super::application::current_platform() {
+        platform.application.with_windows(|window| {
+            window.view_controller.setNeedsStatusBarAppearanceUpdate();
+        });
+    }
+}
+
+/// Resets the iOS status bar content style to follow the system light/dark appearance.
+pub fn reset_status_bar_style() {
+    STATUS_BAR_STYLE.store(-1, std::sync::atomic::Ordering::Relaxed);
     if let Some(platform) = super::application::current_platform() {
         platform.application.with_windows(|window| {
             window.view_controller.setNeedsStatusBarAppearanceUpdate();
@@ -195,6 +217,78 @@ define_class!(
             self.ivars()
                 .with_window(|window| window.handle_back_gesture(recognizer));
         }
+
+        #[unsafe(method(handlePinch:))]
+        fn handle_pinch(&self, recognizer: &UIPinchGestureRecognizer) {
+            self.ivars()
+                .with_window(|window| window.handle_pinch(recognizer));
+        }
+
+        #[unsafe(method(handleHover:))]
+        fn handle_hover(&self, recognizer: &UIHoverGestureRecognizer) {
+            self.ivars()
+                .with_window(|window| window.handle_hover(recognizer));
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            let handled = self
+                .ivars()
+                .with_window(|window| window.handle_presses(presses, true, self.mtm()))
+                .unwrap_or(false);
+            if !handled {
+                // SAFETY: Forwarding unhandled hardware key presses to `UIView`'s responder chain.
+                unsafe {
+                    let _: () = msg_send![super(self), pressesBegan: presses, withEvent: event];
+                }
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            let handled = self
+                .ivars()
+                .with_window(|window| window.handle_presses(presses, false, self.mtm()))
+                .unwrap_or(false);
+            if !handled {
+                // SAFETY: Forwarding unhandled hardware key releases to `UIView`'s responder chain.
+                unsafe {
+                    let _: () = msg_send![super(self), pressesEnded: presses, withEvent: event];
+                }
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            let handled = self
+                .ivars()
+                .with_window(|window| window.handle_presses(presses, false, self.mtm()))
+                .unwrap_or(false);
+            if !handled {
+                // SAFETY: Forwarding cancelled hardware key presses to `UIView`'s responder chain.
+                unsafe {
+                    let _: () = msg_send![super(self), pressesCancelled: presses, withEvent: event];
+                }
+            }
+        }
+
+        #[unsafe(method(hitTest:withEvent:))]
+        fn hit_test_with_event(&self, point: CGPoint, event: Option<&UIEvent>) -> *mut UIView {
+            let passes_to_native = self
+                .ivars()
+                .with_window(|window| {
+                    window.hit_test_native_view(Point::new(px(point.x as f32), px(point.y as f32)))
+                })
+                .flatten()
+                .is_some();
+            if passes_to_native {
+                // Return nil so UIKit routes the hit test through `MetalView` to the
+                // native `UIView` positioned underneath it in `host_view`.
+                return ptr::null_mut();
+            }
+            // SAFETY: Calling `super`'s `hitTest:withEvent:` returns an autoreleased nullable `UIView *`.
+            unsafe { msg_send![super(self), hitTest: point, withEvent: event] }
+        }
     }
 
     unsafe impl UIGestureRecognizerDelegate for MetalView {
@@ -244,6 +338,8 @@ pub(crate) struct IosWindowState {
     window: Retained<UIWindow>,
     /// The UIViewController
     view_controller: Retained<ViewController>,
+    /// Root container view holding embedded native views beneath `view`.
+    host_view: Retained<UIView>,
     /// The Metal-backed UIView
     view: Retained<MetalView>,
     /// The hidden text input view for keyboard input
@@ -285,10 +381,15 @@ pub(crate) struct IosWindowState {
     /// to it, so this identifies the one whose begin depends on an element's claim.
     back_recognizer: Retained<UIScreenEdgePanGestureRecognizer>,
     keyboard_height: Cell<f32>,
-    /// Current mouse position (from touch)
+    last_pinch_scale: Cell<f64>,
+    hovered: Cell<bool>,
+    /// Current mouse position (from touch or pointer hover)
     mouse_position: Cell<Point<Pixels>>,
     /// Current modifiers
     modifiers: Cell<Modifiers>,
+    capslock: Cell<Capslock>,
+    native_views: Rc<RefCell<NativeViews>>,
+    a11y: IosA11yBridge,
     renderer: Mutex<MetalRenderer>,
 }
 
@@ -400,8 +501,39 @@ impl IosWindow {
         back_recognizer.setDelegate(Some(ProtocolObject::from_ref(&*view)));
         view.addGestureRecognizer(&back_recognizer);
 
+        // Two-finger pinch gesture for canvas / media zoom.
+        let pinch_target: &AnyObject = &view;
+        // SAFETY: `MetalView` implements `handlePinch:` and owns the recognizer.
+        let pinch_recognizer = unsafe {
+            UIPinchGestureRecognizer::initWithTarget_action(
+                UIPinchGestureRecognizer::alloc(main_thread),
+                Some(pinch_target),
+                Some(sel!(handlePinch:)),
+            )
+        };
+        pinch_recognizer.setCancelsTouchesInView(false);
+        view.addGestureRecognizer(&pinch_recognizer);
+
+        // Pointer and Apple Pencil hover gesture (iPadOS / Mac Catalyst).
+        let hover_target: &AnyObject = &view;
+        // SAFETY: `MetalView` implements `handleHover:` and owns the recognizer.
+        let hover_recognizer = unsafe {
+            UIHoverGestureRecognizer::initWithTarget_action(
+                UIHoverGestureRecognizer::alloc(main_thread),
+                Some(hover_target),
+                Some(sel!(handleHover:)),
+            )
+        };
+        view.addGestureRecognizer(&hover_recognizer);
+
+        let host_view = UIView::initWithFrame(UIView::alloc(main_thread), metal_frame);
+        host_view.setAutoresizingMask(
+            UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+        );
+        host_view.addSubview(&view);
+
         let view_controller = ViewController::new(main_thread);
-        view_controller.setView(Some(&view));
+        view_controller.setView(Some(&host_view));
         window.setRootViewController(Some(&view_controller));
 
         // Make the window visible
@@ -424,6 +556,7 @@ impl IosWindow {
             display_changed_callback: CallbackSlot::default(),
             window,
             view_controller,
+            host_view,
             view,
             text_input_view,
             bounds: Cell::new(screen_bounds),
@@ -446,8 +579,13 @@ impl IosWindow {
             back_gesture_start: Cell::new(None),
             back_recognizer,
             keyboard_height: Cell::new(0.),
+            last_pinch_scale: Cell::new(1.0),
+            hovered: Cell::new(false),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
+            capslock: Cell::new(Capslock::default()),
+            native_views: Rc::new(RefCell::new(NativeViews::default())),
+            a11y: IosA11yBridge::default(),
             renderer: Mutex::new(renderer),
         };
 
@@ -567,6 +705,193 @@ impl IosWindowState {
         self.modifiers.set(event.modifiers);
         self.input_callback
             .with(|callback| callback(PlatformInput::Scroll(event)));
+    }
+
+    /// Delivers one step of a two-finger pinch gesture.
+    fn handle_pinch(&self, recognizer: &UIPinchGestureRecognizer) {
+        let mut last_scale = self.last_pinch_scale.get();
+        let Some(event) = pinch_event(recognizer, &self.view, &mut last_scale) else {
+            return;
+        };
+        self.last_pinch_scale.set(last_scale);
+        self.mouse_position.set(event.position);
+        self.modifiers.set(event.modifiers);
+        self.input_callback
+            .with(|callback| callback(PlatformInput::Pinch(event)));
+    }
+
+    /// Delivers pointer or Apple Pencil hover transitions.
+    fn handle_hover(&self, recognizer: &UIHoverGestureRecognizer) {
+        let Some(update) = hover_update(recognizer, &self.view) else {
+            return;
+        };
+        match update {
+            HoverUpdate::Entered(event) => {
+                self.mouse_position.set(event.position);
+                self.modifiers.set(event.modifiers);
+                if !self.hovered.replace(true) {
+                    self.hover_status_callback.with(|callback| callback(true));
+                }
+                self.input_callback
+                    .with(|callback| callback(PlatformInput::MouseMove(event)));
+            }
+            HoverUpdate::Moved(event) => {
+                self.mouse_position.set(event.position);
+                self.modifiers.set(event.modifiers);
+                self.input_callback
+                    .with(|callback| callback(PlatformInput::MouseMove(event)));
+            }
+            HoverUpdate::Exited(event) => {
+                self.mouse_position.set(event.position);
+                self.modifiers.set(event.modifiers);
+                if self.hovered.replace(false) {
+                    self.hover_status_callback.with(|callback| callback(false));
+                }
+                self.input_callback
+                    .with(|callback| callback(PlatformInput::MouseExited(event)));
+            }
+        }
+    }
+
+    /// Delivers hardware keyboard press/release events and modifier updates.
+    /// Returns `true` if GPUI consumed all presses in the set.
+    fn handle_presses(
+        &self,
+        presses: &NSSet<UIPress>,
+        is_down: bool,
+        mtm: MainThreadMarker,
+    ) -> bool {
+        let mut any_handled = false;
+        let mut all_handled = !presses.is_empty();
+
+        for press in presses {
+            let Some(key_event) = hardware_key_event(&press, is_down, mtm) else {
+                all_handled = false;
+                continue;
+            };
+            match key_event {
+                HardwareKeyEvent::ModifiersOnly {
+                    modifiers,
+                    capslock,
+                } => {
+                    self.update_modifiers(modifiers, capslock);
+                    any_handled = true;
+                }
+                HardwareKeyEvent::KeyDown {
+                    event,
+                    modifiers,
+                    capslock,
+                } => {
+                    self.update_modifiers(modifiers, capslock);
+                    let native_focused = self.native_views.borrow().focused_id().is_some();
+                    if native_focused {
+                        let taken = {
+                            let mut callback = self
+                                .native_views
+                                .borrow_mut()
+                                .key_down_before_callback
+                                .take();
+                            let result = callback.as_mut().is_some_and(|cb| cb(event.clone()));
+                            if let Some(cb) = callback {
+                                self.native_views
+                                    .borrow_mut()
+                                    .key_down_before_callback
+                                    .get_or_insert(cb);
+                            }
+                            result
+                        };
+                        if !taken {
+                            all_handled = false;
+                            continue;
+                        }
+                    }
+                    let result = self
+                        .input_callback
+                        .with(|callback| callback(PlatformInput::KeyDown(event)));
+                    let consumed = result.is_some_and(|r| !r.propagate || r.default_prevented);
+                    any_handled |= consumed;
+                    if !consumed {
+                        all_handled = false;
+                    }
+                }
+                HardwareKeyEvent::KeyUp {
+                    event,
+                    modifiers,
+                    capslock,
+                } => {
+                    self.update_modifiers(modifiers, capslock);
+                    let result = self
+                        .input_callback
+                        .with(|callback| callback(PlatformInput::KeyUp(event)));
+                    let consumed = result.is_some_and(|r| !r.propagate || r.default_prevented);
+                    any_handled |= consumed;
+                    if !consumed {
+                        all_handled = false;
+                    }
+                }
+            }
+        }
+
+        any_handled && all_handled
+    }
+
+    fn update_modifiers(&self, modifiers: Modifiers, capslock: Capslock) {
+        let changed = self.modifiers.replace(modifiers) != modifiers
+            || self.capslock.replace(capslock) != capslock;
+        if changed {
+            self.input_callback.with(|callback| {
+                callback(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers,
+                    capslock,
+                }))
+            });
+        }
+    }
+
+    fn hit_test_native_view(&self, point: Point<Pixels>) -> Option<NativeViewId> {
+        if !self.native_views.borrow().is_showing_any() {
+            return None;
+        }
+        let mut callback = self.native_views.borrow_mut().hit_test_callback.take()?;
+        let hit = callback(point);
+        self.native_views
+            .borrow_mut()
+            .hit_test_callback
+            .get_or_insert(callback);
+        if let Some(id) = hit {
+            let mut focused_cb = self.native_views.borrow_mut().focused_callback.take();
+            if let Some(cb) = focused_cb.as_mut() {
+                cb(id);
+            }
+            if let Some(cb) = focused_cb {
+                self.native_views
+                    .borrow_mut()
+                    .focused_callback
+                    .get_or_insert(cb);
+            }
+        }
+        hit
+    }
+
+    pub(super) fn sync_a11y_active_state(self: &Rc<Self>) {
+        self.a11y.sync_active_state(self, &self.view);
+    }
+
+    pub(super) fn dispatch_a11y_action(
+        &self,
+        node_id: accesskit::NodeId,
+        action: accesskit::Action,
+    ) -> bool {
+        self.a11y.dispatch_action(node_id, action)
+    }
+
+    fn presented_view_controller(&self) -> Retained<UIViewController> {
+        let mut controller: Retained<UIViewController> =
+            Retained::into_super(self.view_controller.clone());
+        while let Some(presented) = controller.presentedViewController() {
+            controller = presented;
+        }
+        controller
     }
 
     /// Whether UIKit may begin `recognizer` on the view. Only the window's back-gesture
@@ -719,6 +1044,7 @@ impl IosWindowState {
     }
 
     fn notify_appearance_changed(&self) {
+        self.view_controller.setNeedsStatusBarAppearanceUpdate();
         self.appearance_changed_callback.with(|callback| callback());
     }
 
@@ -768,9 +1094,9 @@ impl IosWindowState {
     pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
-        // Hover follows activation. Update it first so activation observers see both change.
-        self.hover_status_callback
-            .with(|callback| callback(is_active));
+        if !is_active && self.hovered.replace(false) {
+            self.hover_status_callback.with(|callback| callback(false));
+        }
         self.active_status_callback
             .with(|callback| callback(is_active));
     }
@@ -961,8 +1287,7 @@ impl PlatformWindow for IosWindow {
     }
 
     fn capslock(&self) -> Capslock {
-        // Would need to check UIKeyModifierFlags
-        Capslock { on: false }
+        self.capslock.get()
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -984,12 +1309,15 @@ impl PlatformWindow for IosWindow {
 
     fn prompt(
         &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
+        level: PromptLevel,
+        msg: &str,
+        detail: Option<&str>,
+        answers: &[PromptButton],
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
+        let presenter = self.presented_view_controller();
+        Some(document_picker::present_alert(
+            &presenter, level, msg, detail, answers,
+        ))
     }
 
     fn activate(&self) {
@@ -1001,8 +1329,7 @@ impl PlatformWindow for IosWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        // The backend doesn't track the pointer, so hover follows activation.
-        self.is_active()
+        self.hovered.get()
     }
 
     fn set_title(&mut self, _title: &str) {
@@ -1078,8 +1405,60 @@ impl PlatformWindow for IosWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let scale_factor = f64::from(self.scale_factor.get());
+        let has_native_views = self.native_views.borrow_mut().apply_scene(
+            scene,
+            scale_factor,
+            &self.host_view,
+            &self.view,
+        );
+        self.view.setOpaque(!has_native_views);
+        self.view.layer().setOpaque(!has_native_views);
         self.renderer.lock().draw(scene);
         gpui::DrawOutcome::Presented
+    }
+
+    unsafe fn attach_native_view(
+        &self,
+        id: NativeViewId,
+        view: NonNull<c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        // SAFETY: Caller guarantees `view` is a live `UIView` pointer with no superview.
+        unsafe { NativeViews::attach(&self.native_views, &self.host_view, &self.view, id, view) }
+    }
+
+    fn set_focused_native_view(&self, id: Option<NativeViewId>) {
+        self.native_views.borrow_mut().set_focused(id);
+    }
+
+    fn on_hit_test_native_view(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
+    ) {
+        self.native_views.borrow_mut().hit_test_callback = Some(callback);
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
+        self.native_views.borrow_mut().focused_callback = Some(callback);
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
+        self.native_views.borrow_mut().key_down_before_callback = Some(callback);
+    }
+
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        if let Some(platform) = self.platform.upgrade() {
+            self.a11y.init(
+                callbacks,
+                &self.state,
+                &self.view,
+                &platform.foreground_executor,
+            );
+        }
+    }
+
+    fn a11y_tree_update(&self, update: accesskit::TreeUpdate) {
+        self.a11y.apply_update(update, &self.state, &self.view);
     }
 
     #[cfg(feature = "test-support")]

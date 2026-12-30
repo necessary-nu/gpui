@@ -1,9 +1,15 @@
 //! UIKit-backed implementation details for the iOS GPUI platform.
 
+mod accessibility;
 mod application;
 mod display;
+mod document_picker;
 mod events;
+mod haptics;
+mod native_views;
+mod pasteboard;
 mod platform;
+mod system_notifications;
 mod text_input;
 mod window;
 
@@ -48,9 +54,13 @@ impl<T> CallbackSlot<T> {
 }
 
 pub(crate) use display::*;
+pub use haptics::{
+    HapticImpactStyle, HapticNotificationType, trigger_haptic_impact, trigger_haptic_notification,
+    trigger_haptic_selection,
+};
 pub use platform::*;
-pub use window::set_status_bar_style;
 pub(crate) use window::*;
+pub use window::{reset_status_bar_style, set_status_bar_style};
 
 /// Returns the native platform implementation for iOS.
 pub fn current_platform(_headless: bool) -> std::rc::Rc<dyn gpui::Platform> {

@@ -8,18 +8,23 @@
 //! - Touch-based input instead of mouse
 //! - System keyboard handling differs significantly
 
-use super::{CallbackSlot, application::IosApplicationState};
+use super::{
+    CallbackSlot,
+    application::IosApplicationState,
+    document_picker, pasteboard,
+    system_notifications::{NotificationCommand, SystemNotificationState},
+};
 use super::{IosDisplay, IosWindow};
-use anyhow::anyhow;
 use block2::RcBlock;
 use futures::{
     StreamExt,
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
+    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardImagePreferences, ClipboardItem,
+    ClipboardKind, CursorStyle, ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    SystemNotification, SystemNotificationResponse, Task, ThermalState, WindowAppearance,
     WindowParams,
 };
 use gpui_platform_apple::{
@@ -31,8 +36,8 @@ use objc2_foundation::{
     NSBundle, NSDictionary, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_ui_kit::{
-    UIApplication, UIPasteboard, UIScreenModeDidChangeNotification, UITraitEnvironment,
-    UIUserInterfaceStyle, UIViewController,
+    UIApplication, UIScreenModeDidChangeNotification, UITraitEnvironment, UIUserInterfaceStyle,
+    UIViewController,
 };
 #[allow(deprecated)]
 // Match UIScreen enumeration, including displays without a connected scene.
@@ -41,8 +46,13 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+
+static IDLE_SLEEP_PREVENTIONS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct IosPlatform(Rc<IosPlatformState>);
 
@@ -56,6 +66,8 @@ pub(crate) struct IosPlatformState {
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
     displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
+    system_notifications: RefCell<SystemNotificationState>,
 }
 
 impl Default for IosPlatform {
@@ -82,6 +94,8 @@ impl IosPlatform {
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
             displays_changed_callback: CallbackSlot::default(),
+            clipboard_image_preferences: RefCell::new(ClipboardImagePreferences::default()),
+            system_notifications: RefCell::new(SystemNotificationState::new()),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -303,39 +317,30 @@ impl Platform for IosPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("File picker not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: File picker receiver was dropped");
-        }
-        rx
+        let presenter = self.presented_view_controller();
+        document_picker::prompt_for_paths(presenter.as_deref(), options)
     }
 
     fn prompt_for_new_path(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        directory: &Path,
+        suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("Save dialog not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: Save dialog receiver was dropped");
+        let presenter = self.presented_view_controller();
+        document_picker::prompt_for_new_path(presenter.as_deref(), directory, suggested_name)
+    }
+
+    fn reveal_path(&self, path: &Path) {
+        // iOS has no Finder; open the system share sheet for the path instead.
+        self.open_with_system(path);
+    }
+
+    fn open_with_system(&self, path: &Path) {
+        if let Some(presenter) = self.presented_view_controller() {
+            document_picker::present_share_sheet(&presenter, path);
         }
-        rx
-    }
-
-    fn reveal_path(&self, _path: &Path) {
-        // iOS doesn't have a file manager like Finder
-    }
-
-    fn open_with_system(&self, _path: &Path) {
-        // Would use UIDocumentInteractionController or UIActivityViewController
     }
 
     fn on_quit(&self, mut callback: Box<dyn FnMut() -> bool>) {
@@ -354,9 +359,53 @@ impl Platform for IosPlatform {
     }
 
     fn prevent_idle_sleep(&self, _reason: &str) -> Task<Result<gpui::ActivityGuard>> {
-        Task::ready(Err(anyhow!(
-            "Idle sleep prevention is not implemented for iOS"
-        )))
+        let previous = IDLE_SLEEP_PREVENTIONS.fetch_add(1, Ordering::SeqCst);
+        if previous == 0
+            && let Some(mtm) = main_thread_marker()
+        {
+            UIApplication::sharedApplication(mtm).setIdleTimerDisabled(true);
+        }
+        Task::ready(Ok(ActivityGuard::new(|| {
+            if IDLE_SLEEP_PREVENTIONS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                // Re-enable the idle timer on the UIKit main queue even if the guard
+                // drops on a background thread.
+                dispatch2::DispatchQueue::main().exec_async(|| {
+                    if IDLE_SLEEP_PREVENTIONS.load(Ordering::SeqCst) == 0
+                        && let Some(mtm) = main_thread_marker()
+                    {
+                        UIApplication::sharedApplication(mtm).setIdleTimerDisabled(false);
+                    }
+                });
+            }
+        })))
+    }
+
+    fn show_system_notification(&self, notification: SystemNotification) {
+        let executor = self.0.foreground_executor.clone();
+        self.0
+            .system_notifications
+            .borrow_mut()
+            .send(&executor, NotificationCommand::Show(notification))
+            .detach();
+    }
+
+    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
+        let executor = self.0.foreground_executor.clone();
+        self.0.system_notifications.borrow_mut().send(
+            &executor,
+            NotificationCommand::Dismiss(gpui::SharedString::from(tag.to_owned())),
+        )
+    }
+
+    fn on_system_notification_response(
+        &self,
+        callback: Box<dyn FnMut(SystemNotificationResponse)>,
+    ) {
+        let executor = self.0.foreground_executor.clone();
+        self.0
+            .system_notifications
+            .borrow_mut()
+            .on_response(&executor, callback);
     }
 
     fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
@@ -392,20 +441,19 @@ impl Platform for IosPlatform {
         true // iOS always auto-hides scrollbars
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        *self.0.clipboard_image_preferences.borrow_mut() = preferences;
+    }
+
     fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         let ClipboardKind::Standard = kind;
-        let pasteboard = UIPasteboard::generalPasteboard();
-        if let Some(text) = item.text() {
-            unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
-        }
+        pasteboard::write_general(item);
     }
 
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let ClipboardKind::Standard = kind;
-        let pasteboard = UIPasteboard::generalPasteboard();
-        Some(ClipboardItem::new_string(
-            unsafe { pasteboard.string() }?.to_string(),
-        ))
+        let preferences = self.0.clipboard_image_preferences.borrow();
+        pasteboard::read_general(&preferences)
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {

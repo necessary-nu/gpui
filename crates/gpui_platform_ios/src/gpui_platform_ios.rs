@@ -7,7 +7,11 @@
 
 pub mod ios;
 
-pub use ios::{IosPlatform, current_platform};
+pub use ios::{
+    HapticImpactStyle, HapticNotificationType, IosPlatform, current_platform,
+    reset_status_bar_style, trigger_haptic_impact, trigger_haptic_notification,
+    trigger_haptic_selection,
+};
 
 /// The foreground color used by the iOS status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
